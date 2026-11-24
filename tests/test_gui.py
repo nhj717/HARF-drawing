@@ -1457,6 +1457,178 @@ def test_scaling_ui_state_round_trip(qapp, tmp_path) -> None:
     win2.close()
 
 
+def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
+    """Forward-mode Cane & Stack state (preset, edits, sliders, Stage-1
+    stack) survives a close / reopen round trip without preset clobber."""
+    cfg = tmp_path / "fwd.json"
+    win = MainWindow(config_path=cfg)
+    s = win.scaling_tab
+    s.presetCombo.setCurrentIndex(2)
+    # Custom edits on top of the preset: the restored preset index must
+    # NOT re-run _on_preset and overwrite them on the next startup.
+    s.nestedSpinBox.setValue(2)
+    s.ncapSpinBox.setValue(7)
+    s.couplingCombo.setCurrentText("Legacy Excel")
+    s.odcEdit.setText("3.71")
+    s.sieEdit.setText("1.65")
+    s.sjEdit.setText("41.5")
+    s.sceEdits[0].setText("2.35")
+    s.stackSpecCombo.setCurrentText("S_stack")
+    s.stackParamEdit.setText("2.7")
+    s.sieStEdit.setText("1.62")
+    s.scestEdits[0].setText("1.9")
+    s.stackForwardButton.click()
+    assert s._stack is not None
+    assert "not computed" not in s.stackResultLabel.text()
+    before = s.collect_state()
+    win.close()
+
+    win2 = MainWindow(config_path=cfg)
+    t = win2.scaling_tab
+    assert t.presetCombo.currentIndex() == 2
+    assert t.modeCombo.currentText() == MODE_FORWARD
+    assert t.unitCombo.currentText() == "mm"
+    assert t.couplingCombo.currentText() == "Legacy Excel"
+    assert t.nestedSpinBox.value() == 2
+    assert t.ncapSpinBox.value() == 7
+    # Every persisted field is restored verbatim (edits, sliders,
+    # stack params, flags, preset index, stack_computed).
+    assert t.collect_state() == before
+    # Paired sliders follow the restored factor edits.
+    assert t.sjSlider.value() == 415
+    assert t.sieSlider.value() == 165
+    assert t.sceSliders[0].value() == 235
+    # Preset restore must not clobber the custom edits.
+    preset = get_scaling_presets()[2]
+    assert read_double(t.odcEdit) != pytest.approx(preset.cane.OD_c * 1e3)
+    # Stage-1 stack readout recomputed (non-placeholder).
+    assert t._stack is not None
+    assert "not computed" not in t.stackResultLabel.text()
+    # Forward left-pane order: cane -> jacket -> factors -> fiber.
+    order = [
+        t.left_layout.indexOf(b)
+        for b in (t.caneBox, t.jacketBox, t.factorsBox, t.fiberBox)
+    ]
+    assert order == sorted(order)
+    win2.close()
+
+
+def test_scaling_persistence_round_trip_backcalc(qapp, tmp_path) -> None:
+    """Back-calc (µm, nested=2) state round-trips through a config."""
+    cfg = tmp_path / "back.json"
+    win = MainWindow(config_path=cfg)
+    s = win.scaling_tab
+    s.presetCombo.setCurrentIndex(1)
+    s.modeCombo.setCurrentText(MODE_BACKCALC)
+    s.unitCombo.setCurrentText("µm")
+    s.nestedSpinBox.setValue(2)
+    s.ncapSpinBox.setValue(6)
+    # Preset-0-like target fiber / jacket / OD_c (proven feasible),
+    # expressed in µm with small custom tweaks.
+    s.dfEdit.setText("262")
+    s.dcorefEdit.setText("41")
+    s.dfEdits[0].setText("26.5")
+    s.tfEdits[0].setText("0.31")
+    s.dfEdits[1].setText("13.2")
+    s.tfEdits[1].setText("0.21")
+    s.odjEdit.setText("10000")
+    s.idjEdit.setText("4000")
+    s.odcEdit.setText("3800")
+    s.sieEdit.setText("1.55")
+    s.sceEdits[0].setText("2.45")
+    s.sceEdits[1].setText("1.95")
+    assert s._result is not None
+    s.stackForwardButton.click()
+    assert s._stack is not None
+    before = s.collect_state()
+    win.close()
+
+    win2 = MainWindow(config_path=cfg)
+    t = win2.scaling_tab
+    assert t.modeCombo.currentText() == MODE_BACKCALC
+    assert t.unitCombo.currentText() == "µm"
+    assert t.nestedSpinBox.value() == 2
+    assert t.presetCombo.currentIndex() == 1
+    # Back-calc deterministically re-solves the same cane from the
+    # restored fiber/jacket/OD_c, so the full state must match.
+    assert t.collect_state() == before
+    # Back-calc left-pane order leads with the target fiber.
+    assert t.left_layout.indexOf(t.fiberBox) < t.left_layout.indexOf(
+        t.caneBox
+    )
+    # Stage-1 stack readout restored, not the placeholder.
+    assert t._stack is not None
+    assert "not computed" not in t.stackResultLabel.text()
+    win2.close()
+
+
+def test_scaling_persistence_about_to_quit(qapp, tmp_path) -> None:
+    """Cmd+Q / QApplication.quit() style exits persist Cane & Stack."""
+    cfg = tmp_path / "quit.json"
+    win = MainWindow(config_path=cfg)
+    win.scaling_tab.sieEdit.setText("1.9")
+    # Direct slot call (what quit() invokes through aboutToQuit),
+    # without win.close().
+    win._on_about_to_quit()
+    payload = json.loads(cfg.read_text())
+    assert payload["ui_state"]["scaling"]["sie"] == "1.9"
+
+    # The real aboutToQuit signal reaches the same save path.
+    win2 = MainWindow(config_path=cfg)
+    win2.scaling_tab.sieEdit.setText("2.1")
+    qapp.aboutToQuit.emit()
+    payload = json.loads(cfg.read_text())
+    assert payload["ui_state"]["scaling"]["sie"] == "2.1"
+    # Slots cleaned up: a second emission is a no-op for this window.
+    qapp.aboutToQuit.emit()
+
+    win3 = MainWindow(config_path=cfg)
+    assert win3.scaling_tab.sieEdit.text() == "2.1"
+    win3.close()
+
+
+def test_scaling_autosave_debounce(qapp, tmp_path) -> None:
+    """Scaling edits arm the debounced autosave; config loads do not."""
+    cfg = tmp_path / "debounce.json"
+    win = MainWindow(config_path=cfg)
+    assert not win._autosave_timer.isActive()
+    win.scaling_tab.sieEdit.setText("1.55")
+    assert win._autosave_timer.isActive()
+    # Firing the debounce persists the edit to config_path.
+    win._autosave_timer.timeout.emit()
+    payload = json.loads(cfg.read_text())
+    assert payload["ui_state"]["scaling"]["sie"] == "1.55"
+    win.close()
+
+    # Loading a config never re-arms the debounce timer...
+    win2 = MainWindow(config_path=cfg)
+    assert not win2._autosave_timer.isActive()
+    # ...but a fresh user edit does.
+    win2.scaling_tab.sjEdit.setText("44.0")
+    assert win2._autosave_timer.isActive()
+    win2.close()
+
+
+def test_scaling_legacy_config_without_preset_keys(qapp, tmp_path) -> None:
+    """Legacy configs lacking preset / stack_computed keys load cleanly."""
+    cfg = tmp_path / "legacy.json"
+    win = MainWindow(config_path=cfg)
+    win.scaling_tab.sieEdit.setText("1.71")
+    win.close()
+    payload = json.loads(cfg.read_text())
+    del payload["ui_state"]["scaling"]["preset"]
+    del payload["ui_state"]["scaling"]["stack_computed"]
+    cfg.write_text(json.dumps(payload))
+
+    win2 = MainWindow(config_path=cfg)
+    t = win2.scaling_tab
+    assert t.sieEdit.text() == "1.71"
+    assert t.presetCombo.currentIndex() == 0
+    assert t._stack is None
+    assert "not computed" in t.stackResultLabel.text()
+    win2.close()
+
+
 # ---------------------------------------------------------------------------
 # A9: un-elided tab bar & SEM / microscope cross-section import
 # ---------------------------------------------------------------------------

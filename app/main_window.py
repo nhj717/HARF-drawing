@@ -11,11 +11,13 @@ tests never touch the user's home directory.
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 
-from PySide6.QtCore import QLocale, Qt, QUrl
+from PySide6.QtCore import QLocale, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QMainWindow,
     QStatusBar,
@@ -103,6 +105,27 @@ class MainWindow(QMainWindow):
         self._optimization_worker: OptimizationWorker | None = None
         # Last successfully built inputs (skips no-op cross-tab refreshes).
         self._last_cross_tab_inputs: SimulationInputs | None = None
+
+        # -- live-edit autosave & exit persistence ------------------------
+        self._loading_config = False
+        # Guards closeEvent- and aboutToQuit-driven saves from running
+        # twice for the same window.
+        self._closed = False
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(500)  # ms, debounced
+        self._autosave_timer.timeout.connect(self._autosave)
+        self.scaling_tab.state_changed.connect(self._schedule_autosave)
+        # macOS Cmd+Q / QApplication.quit() exits never reach closeEvent:
+        # persist on aboutToQuit too.  Qt severs the connection as soon
+        # as this window's C++ object dies and closeEvent disconnects it
+        # explicitly, so several windows can share one QApplication
+        # (pytest) without stale-slot RuntimeErrors.
+        self._about_to_quit_app = QApplication.instance()
+        if self._about_to_quit_app is not None:
+            self._about_to_quit_app.aboutToQuit.connect(
+                self._on_about_to_quit
+            )
 
         self._build_menu()
         self._build_statusbar()
@@ -383,16 +406,22 @@ class MainWindow(QMainWindow):
             self.scaling_tab.apply_state(scaling_state)
 
     def load_config(self, path: str | Path) -> None:
-        inputs, opt = load_config_json(path)
-        self.parameter_tab.apply_inputs(inputs)
-        self.jacket_tab.apply_inputs(inputs)
-        self.capillaries_tab.apply_inputs(inputs)
-        self.direct_tab.apply_inputs(inputs)
-        if opt is not None:
-            self.optimization_tab.apply_inputs(inputs, opt)
-        self._apply_ui_state(read_ui_state(path))
-        self._refresh_cross_tab_state()
-        self.statusBar().showMessage(f"Config loaded from {path}.")
+        # Restored widget values must never look like user edits (and
+        # so must never schedule a redundant autosave).
+        self._loading_config = True
+        try:
+            inputs, opt = load_config_json(path)
+            self.parameter_tab.apply_inputs(inputs)
+            self.jacket_tab.apply_inputs(inputs)
+            self.capillaries_tab.apply_inputs(inputs)
+            self.direct_tab.apply_inputs(inputs)
+            if opt is not None:
+                self.optimization_tab.apply_inputs(inputs, opt)
+            self._apply_ui_state(read_ui_state(path))
+            self._refresh_cross_tab_state()
+            self.statusBar().showMessage(f"Config loaded from {path}.")
+        finally:
+            self._loading_config = False
 
     def save_config(self, path: str | Path) -> None:
         inputs = self.build_inputs()
@@ -402,12 +431,36 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage(f"Config saved to {path}.")
 
+    def _schedule_autosave(self) -> None:
+        """Debounce Cane & Stack edits into one delayed autosave."""
+        if self._loading_config or self.config_path is None:
+            return
+        self._autosave_timer.start()
+
+    def _on_about_to_quit(self) -> None:
+        """Final save for non-closeEvent exits (Cmd+Q, ``quit()``)."""
+        if self._closed:
+            return
+        self._closed = True
+        self._autosave()
+        self._disconnect_about_to_quit()
+
+    def _disconnect_about_to_quit(self) -> None:
+        app = getattr(self, "_about_to_quit_app", None)
+        if app is None:
+            return
+        self._about_to_quit_app = None
+        with contextlib.suppress(RuntimeError, TypeError):
+            app.aboutToQuit.disconnect(self._on_about_to_quit)
+
     def _autosave(self) -> None:
         """Silently persist the session to the startup config path."""
+        if self._autosave_timer.isActive():
+            self._autosave_timer.stop()
         if self.config_path is None:
             return
         # Persistence must never crash the GUI (invalid edits, IO errors).
-        with contextlib.suppress(Exception):
+        try:
             inputs = self.build_inputs()
             opt = self.optimization_tab.to_inputs(inputs.nb_nested)
             save_config_json(
@@ -416,6 +469,27 @@ class MainWindow(QMainWindow):
                 self.config_path,
                 ui_state=self._collect_ui_state(),
             )
+        except Exception:  # noqa: BLE001 - keep the GUI alive
+            # Solver-tab validation failed: still try to persist the
+            # GUI-only state (Cane & Stack, ring texts) by patching the
+            # ui_state block of the existing config file in place.
+            with contextlib.suppress(Exception):
+                self._patch_ui_state_only()
+
+    def _patch_ui_state_only(self) -> None:
+        """Merge the current ``ui_state`` into the existing config file."""
+        if self.config_path is None:
+            return
+        try:
+            with open(self.config_path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        payload["ui_state"] = self._collect_ui_state()
+        with open(self.config_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
 
     def reset_defaults(self) -> None:
         nb = self.capillaries_tab.nb_nested
@@ -436,5 +510,9 @@ class MainWindow(QMainWindow):
             if worker is not None and worker.isRunning():
                 worker.cancel()
                 worker.wait(5000)
-        self._autosave()
+        if not self._closed:
+            self._closed = True
+            self._autosave()
+        self._autosave_timer.stop()
+        self._disconnect_about_to_quit()
         super().closeEvent(event)

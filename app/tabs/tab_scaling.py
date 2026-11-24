@@ -219,6 +219,10 @@ class ScalingTab(QWidget):
 
     pull_requested = Signal()
     push_requested = Signal()
+    # Emitted after every user-driven change (edits, sliders, presets,
+    # mode/unit switches, Stage-1 stack runs) so MainWindow can
+    # debounce-persist the tab; never fires during init or restore.
+    state_changed = Signal()
 
     # Class-level alias so tests (and external callers) can reach the
     # stage-table row map as ``ScalingTab.STAGE_ROWS``.
@@ -229,6 +233,9 @@ class ScalingTab(QWidget):
         # Idempotent app-level no-wheel guard for this tab's widgets.
         install_no_wheel_filter()
         self._updating = False
+        # True while __init__ / apply_state rebuild the widgets so no
+        # programmatic change fires state_changed (and no autosave).
+        self._restoring = True
         self._result: ScalingResult | None = None
         self._stack: StackGeometry | None = None
 
@@ -572,6 +579,7 @@ class ScalingTab(QWidget):
         )
 
         self._on_preset(0)
+        self._restoring = False
 
     # -- helpers -----------------------------------------------------------
     @contextlib.contextmanager
@@ -866,7 +874,8 @@ class ScalingTab(QWidget):
         self._apply_gating(len(preset.cane.d_c))
         self._recompute()
 
-    def _on_stack_forward(self) -> None:
+    def _compute_stack(self) -> StackGeometry:
+        """Stage-1 cane -> stack geometry from the current stack edits."""
         cane = self._read_cane()
         sc = self._lscale()
         nb = self.nestedSpinBox.value()
@@ -874,24 +883,21 @@ class ScalingTab(QWidget):
         scest = tuple(read_double(e) for e in self.scestEdits[:nb])
         spec = self.stackSpecCombo.currentText()
         param = read_double(self.stackParamEdit)
+        if spec == "ID_stack":
+            return cane_to_stack(cane, sie_st, scest, ID_stack=param * sc)
+        if spec == "OD_stack":
+            return cane_to_stack(cane, sie_st, scest, OD_stack=param * sc)
+        return cane_to_stack(cane, sie_st, scest, S_stack=param)
+
+    def _on_stack_forward(self) -> None:
         try:
-            if spec == "S_stack":
-                stack = cane_to_stack(
-                    cane, sie_st, scest, S_stack=param
-                )
-            elif spec == "ID_stack":
-                stack = cane_to_stack(
-                    cane, sie_st, scest, ID_stack=param * sc
-                )
-            else:
-                stack = cane_to_stack(
-                    cane, sie_st, scest, OD_stack=param * sc
-                )
+            stack = self._compute_stack()
         except ScalingError as exc:
             self.stackResultLabel.setText(f"Stack error: {exc}")
             return
         self._stack = stack
         self._render_stack(stack)
+        self.state_changed.emit()
 
     def _on_stack_inverse(self) -> None:
         if self._stack is None:
@@ -925,14 +931,19 @@ class ScalingTab(QWidget):
     def _recompute(self) -> None:
         if self._updating:
             return
-        result = self._compute_scaling()
-        if result is None:
-            for badge in self._flag_badges.values():
-                badge.set_state(None)
-            self.allOkBadge.set_state(None)
-            return
-        self._result = result
-        self._render_result(result)
+        try:
+            result = self._compute_scaling()
+            if result is None:
+                for badge in self._flag_badges.values():
+                    badge.set_state(None)
+                self.allOkBadge.set_state(None)
+                return
+            self._result = result
+            self._render_result(result)
+        finally:
+            if not self._restoring:
+                # A user-driven change: let MainWindow debounce-save it.
+                self.state_changed.emit()
 
     def _compute_scaling(self) -> ScalingResult | None:
         try:
@@ -1217,56 +1228,90 @@ class ScalingTab(QWidget):
             "stack_param": self.stackParamEdit.text(),
             "sie_st": self.sieStEdit.text(),
             "scest": [e.text() for e in self.scestEdits],
+            "preset": self.presetCombo.currentIndex(),
+            "stack_computed": self._stack is not None,
         }
 
     def apply_state(self, state: dict) -> None:
         """Restore the state captured by :meth:`collect_state`."""
-        with self._guard():
-            self.unitCombo.setCurrentText(state.get("unit", "mm"))
-            self.modeCombo.setCurrentText(state.get("mode", MODE_FORWARD))
-            # Back-calculation is always FIXED_JACKET now; ignore any
-            # legacy stored sub-mode and keep the combo pinned.
-            self.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
-            self.couplingCombo.setCurrentText(
-                state.get("coupling", _COUPLING_ITEMS[0][0])
-            )
-            self.ncapSpinBox.setValue(int(state.get("ncap", 6)))
-            self.nestedSpinBox.setValue(int(state.get("nested", 1)))
-            for key, edit in (
-                ("odc", self.odcEdit),
-                ("dcorec", self.dcorecEdit),
-                ("odj", self.odjEdit),
-                ("idj", self.idjEdit),
-                ("sj", self.sjEdit),
-                ("sie", self.sieEdit),
-                ("df", self.dfEdit),
-                ("dcoref", self.dcorefEdit),
-                ("tsleeve", self.tSleeveEdit),
-                ("stack_param", self.stackParamEdit),
-                ("sie_st", self.sieStEdit),
-            ):
-                text = state.get(key)
-                if isinstance(text, str):
-                    edit.setText(text)
-            for key, edits in (
-                ("dc", self.dcEdits),
-                ("tc", self.tcEdits),
-                ("sce", self.sceEdits),
-                ("df_", self.dfEdits),
-                ("tf_", self.tfEdits),
-                ("scest", self.scestEdits),
-            ):
-                for i, text in enumerate(
-                    state.get(key, [])[: len(edits)]
+        self._restoring = True
+        try:
+            with self._guard():
+                preset = state.get("preset")
+                if (
+                    isinstance(preset, int)
+                    and not isinstance(preset, bool)
+                    and 0 <= preset < self.presetCombo.count()
                 ):
+                    # Blocked: _on_preset must never fire here or it
+                    # would clobber the custom edits restored below.
+                    with QSignalBlocker(self.presetCombo):
+                        self.presetCombo.setCurrentIndex(preset)
+                self.unitCombo.setCurrentText(state.get("unit", "mm"))
+                self.modeCombo.setCurrentText(
+                    state.get("mode", MODE_FORWARD)
+                )
+                # Back-calculation is always FIXED_JACKET now; ignore
+                # any legacy stored sub-mode and keep the combo pinned.
+                self.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
+                self.couplingCombo.setCurrentText(
+                    state.get("coupling", _COUPLING_ITEMS[0][0])
+                )
+                self.ncapSpinBox.setValue(int(state.get("ncap", 6)))
+                self.nestedSpinBox.setValue(int(state.get("nested", 1)))
+                for key, edit in (
+                    ("odc", self.odcEdit),
+                    ("dcorec", self.dcorecEdit),
+                    ("odj", self.odjEdit),
+                    ("idj", self.idjEdit),
+                    ("sj", self.sjEdit),
+                    ("sie", self.sieEdit),
+                    ("df", self.dfEdit),
+                    ("dcoref", self.dcorefEdit),
+                    ("tsleeve", self.tSleeveEdit),
+                    ("stack_param", self.stackParamEdit),
+                    ("sie_st", self.sieStEdit),
+                ):
+                    text = state.get(key)
                     if isinstance(text, str):
-                        edits[i].setText(text)
-            spec = state.get("stack_spec")
-            if isinstance(spec, str):
-                self.stackSpecCombo.setCurrentText(spec)
-            backcalc = self.modeCombo.currentText() == MODE_BACKCALC
-            self._reorder_left_pane(backcalc)
-        self._refresh_titles()
-        self._refresh_stack_label()
-        self._apply_gating(self.nestedSpinBox.value())
-        self._recompute()
+                        edit.setText(text)
+                for key, edits in (
+                    ("dc", self.dcEdits),
+                    ("tc", self.tcEdits),
+                    ("sce", self.sceEdits),
+                    ("df_", self.dfEdits),
+                    ("tf_", self.tfEdits),
+                    ("scest", self.scestEdits),
+                ):
+                    for i, text in enumerate(
+                        state.get(key, [])[: len(edits)]
+                    ):
+                        if isinstance(text, str):
+                            edits[i].setText(text)
+                spec = state.get("stack_spec")
+                if isinstance(spec, str):
+                    self.stackSpecCombo.setCurrentText(spec)
+                backcalc = self.modeCombo.currentText() == MODE_BACKCALC
+                self._reorder_left_pane(backcalc)
+            self._refresh_titles()
+            self._refresh_stack_label()
+            self._apply_gating(self.nestedSpinBox.value())
+            self._recompute()
+            self._restore_stack(state)
+        finally:
+            self._restoring = False
+
+    def _restore_stack(self, state: dict) -> None:
+        """Rebuild the read-only Stage-1 stack readout after a restore."""
+        if not state.get("stack_computed") or self._result is None:
+            self._stack = None
+            self.stackResultLabel.setText("Stack: not computed yet.")
+            return
+        # Corrupt or infeasible stack parameters must never raise while
+        # a config is loading: fall back to the placeholder instead.
+        try:
+            self._stack = self._compute_stack()
+            self._render_stack(self._stack)
+        except (ScalingError, TypeError, ValueError):
+            self._stack = None
+            self.stackResultLabel.setText("Stack: not computed yet.")
