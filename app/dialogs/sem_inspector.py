@@ -59,6 +59,7 @@ from app.theme import (
     mono_font_family,
     style_dark_figure,
 )
+from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import make_double_edit, read_double
 from src.sem_metrology import (
@@ -130,6 +131,9 @@ class SemInspectorDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        # Idempotent app-level no-wheel guard (also covers the dialog's
+        # QSpinBox / QDoubleSpinBox / QComboBox widgets).
+        install_no_wheel_filter()
         self.setWindowTitle(f"SEM / Microscope Inspector ({stage})")
         self.resize(1120, 760)
         self._image = None if image is None else np.asarray(image, float)

@@ -114,8 +114,9 @@ class CrossSectionCanvas(QWidget):
         self.ax = self.figure.add_subplot(111)
         self.ax.set_aspect("equal")
         # One-time static layout (no tight_layout on every refresh).
+        # Generous top margin so the 10.5 pt padded title never clips.
         self.figure.subplots_adjust(
-            left=0.08, right=0.97, top=0.92, bottom=0.06
+            left=0.12, right=0.97, top=0.87, bottom=0.10
         )
 
         self.zmSlider = QSlider(Qt.Horizontal)
@@ -283,7 +284,7 @@ class CrossSectionCanvas(QWidget):
         self.ax.set_ylim(-limit, limit)
         self.ax.set_xticks([])
         self.ax.set_yticks([])
-        self.ax.set_title(title)
+        self.ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8)
         self._style_axes()
         self._finish_render()
 
@@ -296,7 +297,7 @@ class CrossSectionCanvas(QWidget):
         )
         self.ax.set_xticks([])
         self.ax.set_yticks([])
-        self.ax.set_title(title)
+        self.ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8)
         self._style_axes()
         self._finish_render()
 
@@ -407,7 +408,10 @@ class CrossSectionCanvas(QWidget):
         self.ax.set_yticks([])
         self.ax.set_title(
             f"Cross-section at z = {z_mm:.2f} mm "
-            f"({n_cap} capillaries, {len(ring_centers)} nested ring(s))"
+            f"({n_cap} capillaries, {len(ring_centers)} nested ring(s))",
+            fontsize=10.5,
+            fontweight="bold",
+            pad=8,
         )
         self._style_axes()
         self._finish_render()

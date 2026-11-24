@@ -29,6 +29,7 @@ from app.tabs.tab_optimization import OptimizationTab
 from app.tabs.tab_parameters import ParameterTab
 from app.tabs.tab_scaling import ScalingTab
 from app.theme import build_cyberpunk_qss, set_application_font
+from app.widgets.no_wheel import install_no_wheel_filter
 from app.workers import OptimizationWorker, SimulationWorker
 from src.io_utils import (
     load_config_json,
@@ -55,6 +56,10 @@ class MainWindow(QMainWindow):
 
     def __init__(self, config_path: str | Path | None = None) -> None:
         super().__init__()
+        # Idempotent app-level guard: wheel scrolling over a spinbox /
+        # combo / slider is forwarded to the enclosing scroll area and
+        # never changes an input value.
+        install_no_wheel_filter()
         # Force the C locale ('.' decimal separator) on every widget of
         # this window, even when the OS runs e.g. German (de_DE).
         QLocale.setDefault(QLocale.c())

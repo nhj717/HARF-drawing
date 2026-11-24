@@ -18,13 +18,20 @@ from scipy.special import erf
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QLocale, Qt
+from PySide6.QtCore import QLocale, QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QScrollArea,
+    QSlider,
+    QSpinBox,
     QSplitter,
+    QVBoxLayout,
+    QWidget,
 )
 
 from app.dialogs.sem_inspector import SemApplyPayload, SemInspectorDialog
@@ -42,6 +49,7 @@ from app.theme import (
 from app.widgets.cross_section_canvas import (
     compute_capillary_centers,
 )
+from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.plot_canvas import (
     SCHEMATIC_VIEW,
     TEMPERATURE_VIEW,
@@ -1535,4 +1543,139 @@ def test_scaling_tab_apply_sem_payload_selective(qapp) -> None:
     assert read_double(s.tfEdits[1]) == pytest.approx(2.0, rel=1e-6)
     assert read_double(s.tfEdits[2]) == pytest.approx(0.15, rel=1e-9)
     assert read_double(s.dfEdit) == pytest.approx(124.8, rel=1e-6)
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# A10: no-wheel input guard, factor sliders & enlarged diagrams
+# ---------------------------------------------------------------------------
+
+
+def _wheel_event(widget: QWidget, angle_dy: int = -120) -> QWheelEvent:
+    """A wheel event centred on ``widget`` (Qt6 constructor)."""
+    return QWheelEvent(
+        QPointF(widget.width() / 2.0, widget.height() / 2.0),
+        QPointF(120.0, 120.0),
+        QPoint(0, 0),
+        QPoint(0, angle_dy),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+
+
+def test_no_wheel_filter_blocks_and_forwards(qapp) -> None:
+    """Wheel over spinboxes / combos / sliders never changes values.
+
+    The intercepted events are re-posted to the enclosing
+    ``QScrollArea`` viewport, so page scrolling keeps working while
+    the pointer is over an input widget.
+    """
+    filt = install_no_wheel_filter(qapp)
+    assert filt is not None
+
+    spin = QSpinBox()
+    spin.setRange(0, 100)
+    spin.setValue(5)
+    dspin = QDoubleSpinBox()
+    dspin.setRange(0.0, 100.0)
+    dspin.setValue(5.0)
+    combo = QComboBox()
+    combo.addItems(("a", "b", "c"))
+    slider = QSlider(Qt.Orientation.Horizontal)
+    slider.setRange(0, 100)
+    slider.setValue(5)
+
+    # Tall host inside a small scroll area so scrolling is possible.
+    host = QWidget()
+    host.setMinimumHeight(600)
+    host_layout = QVBoxLayout(host)
+    for widget in (spin, dspin, combo, slider):
+        host_layout.addWidget(widget)
+    area = QScrollArea()
+    area.setWidget(host)
+    area.resize(200, 150)
+    area.show()
+    qapp.processEvents()
+    bar = area.verticalScrollBar()
+    bar.setValue(0)
+    assert bar.maximum() > 0
+
+    for widget in (spin, dspin, combo, slider):
+        QApplication.sendEvent(widget, _wheel_event(widget))  # unfocused
+        qapp.processEvents()
+        widget.setFocus()  # focused: the guard is focus-independent
+        qapp.processEvents()
+        QApplication.sendEvent(widget, _wheel_event(widget))
+        qapp.processEvents()
+    assert spin.value() == 5
+    assert dspin.value() == 5.0
+    assert combo.currentIndex() == 0
+    assert slider.value() == 5
+    # The swallowed events were forwarded to the enclosing scroll area.
+    assert bar.value() > 0
+    area.close()
+
+
+def test_scaling_factor_slider_sync(qapp) -> None:
+    """Slider <-> edit sync, live recompute, no out-of-range clobber."""
+    win = MainWindow()
+    s = win.scaling_tab
+    # Slider -> edit (S_j formats with 1 decimal, others with 2).
+    s.sjSlider.setValue(410)
+    assert s.sjEdit.text() == "41.0"
+    s.sieSlider.setValue(250)
+    assert s.sieEdit.text() == "2.50"
+    s.sceSliders[0].setValue(330)
+    assert s.sceEdits[0].text() == "3.30"
+    # Live recomputation while dragging the slider.
+    result_before = s._result
+    assert result_before is not None
+    s.sjSlider.setValue(420)
+    assert s._result is not None
+    assert s._result is not result_before
+    # Edit -> slider (in range).
+    s.sieEdit.setText("2.5")
+    assert s.sieSlider.value() == 250
+    s.sceEdits[0].setText("3.3")
+    assert s.sceSliders[0].value() == 330
+    # Out-of-range typed value is never clobbered nor clamped in the
+    # edit; only the paired slider clamps to its own range.
+    s.sjEdit.setText("350.0")
+    assert s.sjEdit.text() == "350.0"
+    assert s.sjSlider.value() == 2000
+    win.close()
+
+
+def test_scaling_sce_slider_gating(qapp) -> None:
+    """nestedSpinBox gates the S_ce slider rows like the edits."""
+    win = MainWindow()
+    s = win.scaling_tab
+    s.nestedSpinBox.setValue(3)
+    assert all(sl.isEnabled() for sl in s.sceSliders)
+    s.nestedSpinBox.setValue(1)
+    assert s.sceSliders[0].isEnabled()
+    assert not s.sceSliders[1].isEnabled()
+    assert not s.sceSliders[2].isEnabled()
+    win.close()
+
+
+def test_scaling_right_pane_scroll_and_titles(qapp) -> None:
+    """Right pane is scrollable; canvas titles never clip the figure."""
+    win = MainWindow()
+    s = win.scaling_tab
+    assert isinstance(s.rightScroll, QScrollArea)
+    for view in (s.caneCanvas, s.fiberCanvas):
+        assert view.minimumHeight() >= 380
+        fig = view.figure
+        view.canvas.resize(560, 460)
+        qapp.processEvents()
+        renderer = view.canvas.get_renderer()
+        bbox = view.ax.title.get_window_extent(renderer).transformed(
+            fig.transFigure.inverted()
+        )
+        assert bbox.y1 <= 0.995
+        assert bbox.x0 >= 0.0
+        assert bbox.x1 <= 1.0
     win.close()

@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextlib
 import math
 
-from PySide6.QtCore import QLocale, Qt, Signal
+from PySide6.QtCore import QLocale, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -33,6 +33,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -44,6 +46,7 @@ from PySide6.QtWidgets import (
 from app.dialogs.sem_inspector import SemApplyPayload
 from app.theme import GREEN, RED, TEXT_MUTED
 from app.widgets.cross_section_canvas import CrossSectionCanvas
+from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import make_double_edit, read_double
 from src.models import MAX_NESTED_RINGS
@@ -138,6 +141,27 @@ def _form_box(title: str, rows: list[tuple[str, QWidget]]) -> QGroupBox:
     return box
 
 
+def _make_factor_slider(minimum: int, maximum: int, page: int) -> QSlider:
+    """A horizontal factor slider (integer range, fractional value)."""
+    slider = QSlider(Qt.Orientation.Horizontal)
+    slider.setRange(minimum, maximum)
+    slider.setSingleStep(1)
+    slider.setPageStep(page)
+    return slider
+
+
+def _slider_edit_row(slider: QSlider, edit: QLineEdit) -> QWidget:
+    """Compact slider + fixed-width numeric edit sub-row."""
+    row = QWidget()
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(6)
+    edit.setFixedWidth(76)
+    layout.addWidget(slider, 1)
+    layout.addWidget(edit)
+    return row
+
+
 class _FlagBadge(QLabel):
     """Compact OK / FAIL / ``--`` chip for one feasibility flag."""
 
@@ -184,6 +208,8 @@ class ScalingTab(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        # Idempotent app-level no-wheel guard for this tab's widgets.
+        install_no_wheel_filter()
         self._updating = False
         self._result: ScalingResult | None = None
         self._stack: StackGeometry | None = None
@@ -249,6 +275,14 @@ class ScalingTab(QWidget):
                 v, 0.0, 1e5, tooltip=f"Ring {i + 1} expansion S_ce,{i + 1}"
             )
             for i, v in enumerate((2.5, 2.0, 1.8))
+        ]
+
+        # -- factor sliders (paired 1:1 with the factor edits) --------------
+        self.sjSlider = _make_factor_slider(10, 2000, 50)  # 1.0..200.0
+        self.sieSlider = _make_factor_slider(20, 400, 10)  # 0.20..4.00
+        self.sceSliders = [
+            _make_factor_slider(20, 600, 10)  # 0.20..6.00
+            for _ in range(MAX_NESTED_RINGS)
         ]
 
         # -- fiber edits ---------------------------------------------------
@@ -344,11 +378,25 @@ class ScalingTab(QWidget):
             self.stageTable.setItem(r, 0, QTableWidgetItem(label))
         self.stageTable.horizontalHeader().setStretchLastSection(True)
         self.stageTable.setColumnWidth(0, 150)
+        # Inside the scrollable right pane the table must never collapse
+        # into a tiny squished box: reserve the header + every row.
+        table_min_h = (
+            self.stageTable.horizontalHeader().sizeHint().height()
+            + self.stageTable.verticalHeader().defaultSectionSize()
+            * self.stageTable.rowCount()
+            + 4
+        )
+        self.stageTable.setMinimumHeight(int(table_min_h))
         table_layout.addWidget(self.stageTable)
 
         # -- canvases ----------------------------------------------------------
         self.caneCanvas = CrossSectionCanvas()
         self.fiberCanvas = CrossSectionCanvas()
+        for canvas in (self.caneCanvas, self.fiberCanvas):
+            canvas.setMinimumHeight(420)
+            canvas.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
 
         # -- layout --------------------------------------------------------------
         selector_rows = [
@@ -368,11 +416,16 @@ class ScalingTab(QWidget):
             cane_rows.append((f"t_c,{i + 1}", self.tcEdits[i]))
         cane_rows.append(("SEM import", self.importCaneSemButton))
         factors_rows: list[tuple[str, QWidget]] = [
-            ("S_j", self.sjEdit),
-            ("S_ie", self.sieEdit),
+            ("S_j", _slider_edit_row(self.sjSlider, self.sjEdit)),
+            ("S_ie", _slider_edit_row(self.sieSlider, self.sieEdit)),
         ]
         for i in range(MAX_NESTED_RINGS):
-            factors_rows.append((f"S_ce,{i + 1}", self.sceEdits[i]))
+            factors_rows.append(
+                (
+                    f"S_ce,{i + 1}",
+                    _slider_edit_row(self.sceSliders[i], self.sceEdits[i]),
+                )
+            )
         fiber_rows: list[tuple[str, QWidget]] = [
             ("D_f", self.dfEdit),
             ("D_core_f", self.dcorefEdit),
@@ -439,13 +492,18 @@ class ScalingTab(QWidget):
         right_layout.addWidget(flags_box)
         right_layout.addWidget(self.tableBox)
         canvases = QHBoxLayout()
-        canvases.addWidget(self.caneCanvas)
-        canvases.addWidget(self.fiberCanvas)
+        canvases.setContentsMargins(0, 0, 0, 0)
+        canvases.setSpacing(8)
+        canvases.addWidget(self.caneCanvas, stretch=1)
+        canvases.addWidget(self.fiberCanvas, stretch=1)
         right_layout.addLayout(canvases, stretch=1)
+        # The whole right pane (flags + stage table + diagrams) scrolls
+        # so the enlarged canvases never squeeze the stage table.
+        self.rightScroll = wrap_scroll(right)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(wrap_scroll(left))
-        splitter.addWidget(right)
+        splitter.addWidget(self.rightScroll)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         layout = QVBoxLayout(self)
@@ -472,6 +530,12 @@ class ScalingTab(QWidget):
             self.sieStEdit, *self.scestEdits,
         ):
             edit.textChanged.connect(lambda _text: self._recompute())
+        self._wire_factor_slider(self.sjSlider, self.sjEdit, 10.0, 1)
+        self._wire_factor_slider(self.sieSlider, self.sieEdit, 100.0, 2)
+        for slider, edit in zip(
+            self.sceSliders, self.sceEdits, strict=True
+        ):
+            self._wire_factor_slider(slider, edit, 100.0, 2)
         self.stackForwardButton.clicked.connect(self._on_stack_forward)
         self.stackInverseButton.clicked.connect(self._on_stack_inverse)
         self.pullButton.clicked.connect(self.pull_requested.emit)
@@ -493,6 +557,43 @@ class ScalingTab(QWidget):
             yield
         finally:
             self._updating = False
+
+    def _wire_factor_slider(
+        self,
+        slider: QSlider,
+        edit: QLineEdit,
+        scale: float,
+        decimals: int,
+    ) -> None:
+        """Bidirectional slider <-> line-edit sync (the edit wins).
+
+        Slider drags overwrite the edit text (which then triggers the
+        normal ``_recompute`` pipeline, updating the Cane / Final Fiber
+        diagrams and stage table live); typed values move only the
+        slider, clamped to its range and under a signal blocker so an
+        out-of-range value (e.g. ``S_j = 350.0``) is never clobbered.
+        """
+
+        def _from_slider(value: int) -> None:
+            edit.setText(f"{value / scale:.{decimals}f}")
+
+        def _from_edit(text: str) -> None:
+            try:
+                value = float(text)
+            except ValueError:
+                return
+            if not math.isfinite(value):
+                return
+            clamped = max(
+                slider.minimum(),
+                min(slider.maximum(), round(value * scale)),
+            )
+            with QSignalBlocker(slider):
+                slider.setValue(int(clamped))
+
+        slider.valueChanged.connect(_from_slider)
+        edit.textChanged.connect(_from_edit)
+        _from_edit(edit.text())
 
     def coupling(self) -> CouplingMode:
         """The currently selected jacket <-> cane coupling mode."""
@@ -576,6 +677,8 @@ class ScalingTab(QWidget):
     def _apply_gating(self, nb: int) -> None:
         """Enable only the first ``nb`` ring rows of every ring group."""
         nb = max(1, min(int(nb), MAX_NESTED_RINGS))
+        for i, slider in enumerate(self.sceSliders):
+            slider.setEnabled(i < nb)
         for group in (
             self.dcEdits,
             self.tcEdits,

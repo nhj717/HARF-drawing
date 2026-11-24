@@ -15,6 +15,7 @@ from PySide6.QtCore import QLocale
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
+from app.widgets.no_wheel import install_no_wheel_filter
 from src.io_utils import default_user_config_path
 
 __all__ = ["main"]
@@ -50,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication.instance() or QApplication(
         ["harf-drawing"] if argv is not None else sys.argv
     )
+    # Accidental wheel scrolling must never change an input value.
+    install_no_wheel_filter(app)
     window = MainWindow(config_path=_resolve_config_path(args))
     window.show()
     return app.exec()
