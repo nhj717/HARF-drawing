@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Wedge
+from matplotlib.ticker import MaxNLocator
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -114,9 +115,11 @@ class CrossSectionCanvas(QWidget):
         self.ax = self.figure.add_subplot(111)
         self.ax.set_aspect("equal")
         # One-time static layout (no tight_layout on every refresh).
-        # Generous top margin so the 10.5 pt padded title never clips.
+        # Generous left / bottom margins so the axis-label + tick-label
+        # scales and the 10.5 pt padded title never clip the figure
+        # (verified inside [0.01, 0.99] at both 442x420 and 560x460).
         self.figure.subplots_adjust(
-            left=0.12, right=0.97, top=0.87, bottom=0.10
+            left=0.18, right=0.94, top=0.87, bottom=0.15
         )
 
         self.zmSlider = QSlider(Qt.Horizontal)
@@ -189,15 +192,19 @@ class CrossSectionCanvas(QWidget):
         ring_bore: Sequence[float],
         n_cap: int,
         guide_radius: float | None = None,
+        unit: str = "",
     ) -> None:
-        """Render a static (non-scrubbed) cross-section, radii in µm.
+        """Render a static (non-scrubbed) cross-section.
 
-        Used by the Cane & Stack tab for the pre-simulation cane (stage
-        E) and target fiber (stage I) schematics: the slider row is
-        hidden, ``guide_radius`` (default: core + ring-1 outer radius,
-        i.e. capillaries tangent to the core) is the ring-1 center
-        circle radius, and the render is memoized on the rounded
-        geometry tuple so unchanged re-renders cost nothing.
+        All radii are expressed in the display ``unit`` (e.g. ``"mm"``
+        or ``"µm"``) and the axes carry a clean tick / label scale in
+        that same unit.  Used by the Cane & Stack tab for the
+        pre-simulation cane (stage E) and target fiber (stage I)
+        schematics: the slider row is hidden, ``guide_radius`` (default:
+        core + ring-1 outer radius, i.e. capillaries tangent to the
+        core) is the ring-1 center circle radius, and the render is
+        memoized on the rounded geometry tuple (including ``unit``) so
+        unchanged re-renders cost nothing.
         """
 
         def rk(value: float) -> float | None:
@@ -209,6 +216,7 @@ class CrossSectionCanvas(QWidget):
             rk(r_core), tuple(rk(v) for v in ring_outer),
             tuple(rk(v) for v in ring_bore), int(n_cap),
             rk(guide_radius) if guide_radius is not None else None,
+            unit,
         )
         if key == self._last_state_key:
             return
@@ -282,10 +290,8 @@ class CrossSectionCanvas(QWidget):
         limit = max(r_outer, r_core) * 1.15
         self.ax.set_xlim(-limit, limit)
         self.ax.set_ylim(-limit, limit)
-        self.ax.set_xticks([])
-        self.ax.set_yticks([])
         self.ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8)
-        self._style_axes()
+        self._style_axes(unit)
         self._finish_render()
 
     def _draw_invalid(self, title: str) -> None:
@@ -326,12 +332,36 @@ class CrossSectionCanvas(QWidget):
         self._style_axes()
         self._finish_render()
 
-    def _style_axes(self) -> None:
+    def _style_axes(self, unit: str = "") -> None:
+        """Theme the axes; a non-empty ``unit`` adds a clean scale.
+
+        With ``unit`` (e.g. ``"mm"`` / ``"µm"``) the axes show sparse
+        ``MaxNLocator`` ticks with unit-bearing labels and a subtle
+        dotted grid so diameters / gaps can be read off the schematic;
+        without it only the plain ``x`` / ``y`` labels remain.
+        """
         self.figure.patch.set_facecolor(BG_DARK)
         self.ax.set_facecolor(SURFACE_LOWEST)
         self.ax.title.set_color(TEXT_MUTED)
         for spine in self.ax.spines.values():
             spine.set_color("#3a494a")
+        self.ax.set_xlabel(
+            f"x [{unit}]" if unit else "x",
+            fontsize=8.5, color=TEXT_MUTED, labelpad=3,
+        )
+        self.ax.set_ylabel(
+            f"y [{unit}]" if unit else "y",
+            fontsize=8.5, color=TEXT_MUTED, labelpad=3,
+        )
+        if not unit:
+            return
+        self.ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
+        self.ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        self.ax.tick_params(
+            axis="both", which="both", labelsize=8.5, length=3.5,
+            colors=TEXT_MUTED,
+        )
+        self.ax.grid(True, linestyle=":", alpha=0.35, color="#3a494a")
 
     def _draw_capillary_rings(
         self,
@@ -404,8 +434,6 @@ class CrossSectionCanvas(QWidget):
         limit = max(R, r) * 1.15
         self.ax.set_xlim(-limit, limit)
         self.ax.set_ylim(-limit, limit)
-        self.ax.set_xticks([])
-        self.ax.set_yticks([])
         self.ax.set_title(
             f"Cross-section at z = {z_mm:.2f} mm "
             f"({n_cap} capillaries, {len(ring_centers)} nested ring(s))",
@@ -413,5 +441,6 @@ class CrossSectionCanvas(QWidget):
             fontweight="bold",
             pad=8,
         )
-        self._style_axes()
+        # The scrubbed view renders radii in micrometres.
+        self._style_axes("µm")
         self._finish_render()

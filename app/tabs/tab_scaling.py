@@ -982,27 +982,32 @@ class ScalingTab(QWidget):
 
     def _update_canvases(self, result: ScalingResult) -> None:
         unit = self._unit_name()
+        # Stage diameters (m) -> radii in the display unit:
+        # 0.5 / 1e-3 = 500.0 for mm, 0.5 / 1e-6 = 5e5 for µm.
+        scale = 500.0 if unit == "mm" else 5e5
         stage_e = result.stages["E"]
         stage_i = result.stages["I"]
         self.caneCanvas.set_static_geometry(
             f"Cane (stage E) [{unit}]",
-            r_outer=stage_e.OD_j * 5e5,
-            r_bore=stage_e.ID_j * 5e5,
-            r_env=stage_e.zeta * 5e5,
-            r_core=stage_e.D_core * 5e5,
-            ring_outer=tuple(D * 5e5 for D in stage_e.Delta),
-            ring_bore=tuple(d * 5e5 for d in stage_e.d),
+            r_outer=stage_e.OD_j * scale,
+            r_bore=stage_e.ID_j * scale,
+            r_env=stage_e.zeta * scale,
+            r_core=stage_e.D_core * scale,
+            ring_outer=tuple(D * scale for D in stage_e.Delta),
+            ring_bore=tuple(d * scale for d in stage_e.d),
             n_cap=result.n_cap,
+            unit=unit,
         )
         self.fiberCanvas.set_static_geometry(
             f"Final fiber (stage I) [{unit}]",
-            r_outer=stage_i.OD_j * 5e5,
-            r_bore=stage_i.zeta * 5e5,
-            r_env=stage_i.zeta * 5e5,
-            r_core=stage_i.D_core * 5e5,
-            ring_outer=tuple(D * 5e5 for D in stage_i.Delta),
-            ring_bore=tuple(d * 5e5 for d in stage_i.d),
+            r_outer=stage_i.OD_j * scale,
+            r_bore=stage_i.zeta * scale,
+            r_env=stage_i.zeta * scale,
+            r_core=stage_i.D_core * scale,
+            ring_outer=tuple(D * scale for D in stage_i.Delta),
+            ring_bore=tuple(d * scale for d in stage_i.d),
             n_cap=result.n_cap,
+            unit=unit,
         )
 
     def _set_status(self, text: str, ok: bool) -> None:

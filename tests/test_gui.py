@@ -1679,3 +1679,120 @@ def test_scaling_right_pane_scroll_and_titles(qapp) -> None:
         assert bbox.x0 >= 0.0
         assert bbox.x1 <= 1.0
     win.close()
+
+
+def _assert_scaled_axes(view, unit: str, r_outer_m: float) -> None:
+    """Unit-accurate ticks / labels / symmetric limits on one canvas."""
+    ax = view.ax
+    scale = 500.0 if unit == "mm" else 5e5
+    expected = r_outer_m * scale * 1.15
+    assert ax.get_xlabel() == f"x [{unit}]"
+    assert ax.get_ylabel() == f"y [{unit}]"
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert x1 == pytest.approx(expected, rel=1e-9)
+    assert y1 == pytest.approx(expected, rel=1e-9)
+    assert x0 == pytest.approx(-x1, rel=1e-9)
+    assert y0 == pytest.approx(-y1, rel=1e-9)
+    # MaxNLocator may emit out-of-range ticks (Matplotlib clips them at
+    # render time); the in-range set must be sparse and non-empty.
+    for axis, lo, hi in ((ax.xaxis, x0, x1), (ax.yaxis, y0, y1)):
+        ticks = [
+            float(t.get_text().replace("−", "-"))
+            for t in axis.get_ticklabels()
+            if t.get_text()
+        ]
+        in_range = [v for v in ticks if lo <= v <= hi]
+        assert 2 <= len(in_range) <= 6, f"{unit} ticks: {ticks}"
+
+
+def test_scaling_tab_canvas_axis_scales(qapp) -> None:
+    """Cane / fiber schematics carry unit-accurate axis scales."""
+    win = MainWindow()
+    s = win.scaling_tab
+    assert s._result is not None
+    _assert_scaled_axes(s.caneCanvas, "mm", s._result.stages["E"].OD_j)
+    _assert_scaled_axes(s.fiberCanvas, "mm", s._result.stages["I"].OD_j)
+    # Switching the global unit toggle redraws both canvases in µm
+    # (geometry, ticks and labels) instead of stale mm content.
+    s.unitCombo.setCurrentText("µm")
+    qapp.processEvents()
+    assert s._result is not None
+    _assert_scaled_axes(s.caneCanvas, "µm", s._result.stages["E"].OD_j)
+    _assert_scaled_axes(s.fiberCanvas, "µm", s._result.stages["I"].OD_j)
+    win.close()
+
+
+def _canvas_label_bboxes(view):
+    """Figure-fraction bboxes of the title, labels, in-range ticks.
+
+    A real ``draw()`` is required first: Matplotlib only computes the
+    axis-label auto offsets (below the tick labels) at draw time, so a
+    never-drawn label reports a degenerate bbox pinned at the figure
+    origin.  Out-of-range MaxNLocator ticks are skipped — Matplotlib
+    clips and never renders them.
+    """
+    view.canvas.draw()
+    renderer = view.canvas.get_renderer()
+    inv = view.figure.transFigure.inverted()
+
+    def _frac(artist):
+        return artist.get_window_extent(renderer).transformed(inv)
+
+    yield "title", _frac(view.ax.title)
+    yield "xlabel", _frac(view.ax.xaxis.label)
+    yield "ylabel", _frac(view.ax.yaxis.label)
+    xlim, ylim = view.ax.get_xlim(), view.ax.get_ylim()
+    for tick in view.ax.get_xticklabels():
+        text = tick.get_text()
+        if text:
+            value = float(text.replace("−", "-"))
+            if xlim[0] <= value <= xlim[1]:
+                yield f"xtick {text}", _frac(tick)
+    for tick in view.ax.get_yticklabels():
+        text = tick.get_text()
+        if text:
+            value = float(text.replace("−", "-"))
+            if ylim[0] <= value <= ylim[1]:
+                yield f"ytick {text}", _frac(tick)
+
+
+def test_scaling_tab_canvas_labels_never_clip(qapp) -> None:
+    """Title, axis labels and in-range ticks stay inside the figure."""
+    import logging
+
+    win = MainWindow()
+    s = win.scaling_tab
+    messages: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Capture()
+    logger = logging.getLogger("matplotlib.font_manager")
+    logger.addHandler(handler)
+    try:
+        for unit in ("mm", "µm"):
+            if s.unitCombo.currentText() != unit:
+                s.unitCombo.setCurrentText(unit)
+                qapp.processEvents()
+            assert s._result is not None
+            for view in (s.caneCanvas, s.fiberCanvas):
+                # Both the live 1280x800 canvas size and the tab's
+                # enlarged 420 px diagram size, at the canvas dpi=100.
+                for width, height in ((442, 420), (560, 460)):
+                    view.canvas.resize(width, height)
+                    view.figure.set_size_inches(width / 100, height / 100)
+                    qapp.processEvents()
+                    artists = list(_canvas_label_bboxes(view))
+                    assert len(artists) > 5, "missing tick labels"
+                    for name, bbox in artists:
+                        assert bbox.x0 >= 0.01, f"{unit} {name}: {bbox}"
+                        assert bbox.x1 <= 0.99, f"{unit} {name}: {bbox}"
+                        assert bbox.y0 >= 0.01, f"{unit} {name}: {bbox}"
+                        assert bbox.y1 <= 0.99, f"{unit} {name}: {bbox}"
+    finally:
+        logger.removeHandler(handler)
+    assert not messages, f"findfont warnings: {messages}"
+    win.close()
