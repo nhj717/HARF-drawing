@@ -2072,3 +2072,21 @@ def test_cross_section_canvas_zoom_controls(qapp) -> None:
     assert ry[0] == pytest.approx(-expected, rel=1e-9)
     assert not view._user_zoomed
     win.close()
+
+
+def test_asset_paths_absolute_from_any_cwd(
+    qapp, tmp_path, monkeypatch
+) -> None:
+    """Logo/GitHub icons resolve absolutely and exist from any cwd."""
+    from app import main_window
+
+    for p in (main_window._LOGO_PATH, main_window._GITHUB_ICON_PATH):
+        assert p.is_absolute()
+        assert p.exists()
+    monkeypatch.chdir(tmp_path)
+    assert main_window._LOGO_PATH.exists()
+    assert main_window._GITHUB_ICON_PATH.exists()
+    # The full window (icons included) builds fine from tmp_path.
+    win = MainWindow(config_path=tmp_path / "cfg.json")
+    assert not win.windowIcon().isNull()
+    win.close()

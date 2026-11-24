@@ -47,8 +47,10 @@ from src.scaling import solver_inputs_to_scaling
 __all__ = ["MainWindow"]
 
 _GITHUB_URL = "https://github.com/nhj717/HARF-drawing"
-_LOGO_PATH = Path("reference/Logo.png")
-_GITHUB_ICON_PATH = Path("reference/github-mark.png")
+# Anchor bundled assets to the repo root so the app runs from any cwd.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_LOGO_PATH = _REPO_ROOT / "reference" / "Logo.png"
+_GITHUB_ICON_PATH = _REPO_ROOT / "reference" / "github-mark.png"
 
 
 class MainWindow(QMainWindow):
