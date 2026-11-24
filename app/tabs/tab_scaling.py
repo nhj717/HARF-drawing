@@ -349,13 +349,6 @@ class ScalingTab(QWidget):
             tooltip="Cane sleeve wall t_sleeve (manual S_j sub-mode)",
         )
         self.tSleeveEdit.hide()
-        self.backcalcButton = QPushButton("Solve Back-Calc")
-        self.backcalcButton.setObjectName("btn_accent")
-        self.backcalcButton.setToolTip(
-            "Recover the cane from the target fiber "
-            "(fixed jacket, OD_c given)"
-        )
-        self.backcalcButton.hide()  # visible in Back-calc mode only
         self.stackSpecCombo = QComboBox()
         self.stackSpecCombo.addItems(_STACK_SPECS)
         self.stackParamLabel = QLabel("S_stack (–)")
@@ -473,7 +466,6 @@ class ScalingTab(QWidget):
             fiber_rows.append((f"d_f,{i + 1}", self.dfEdits[i]))
             fiber_rows.append((f"t_f,{i + 1}", self.tfEdits[i]))
         fiber_rows.append(("SEM import", self.importFiberSemButton))
-        fiber_rows.append(("Back-calc", self.backcalcButton))
 
         self.caneBox = _form_box("Cane (stage E)", cane_rows)
         self.jacketBox = _form_box(
@@ -549,7 +541,6 @@ class ScalingTab(QWidget):
         self.couplingCombo.currentTextChanged.connect(
             lambda _text: self._recompute()
         )
-        self.backcalcButton.clicked.connect(self._on_backcalc_solve)
         self.stackSpecCombo.currentTextChanged.connect(self._on_stack_spec)
         self.ncapSpinBox.valueChanged.connect(
             lambda _value: self._recompute()
@@ -722,6 +713,26 @@ class ScalingTab(QWidget):
         ):
             for i, edit in enumerate(group):
                 edit.setEnabled(i < nb)
+        self._apply_sj_gating()
+
+    def _apply_sj_gating(self) -> None:
+        """Gate the S_j slider / edit on the active mode.
+
+        Back-calc solves S_j from the target fiber (FIXED_JACKET),
+        so the controls stay read-only there — they still update
+        live via :meth:`_fill_cane` (which writes both the edit and
+        the paired slider).  Forward keeps them interactive.
+        """
+        backcalc = self.modeCombo.currentText() == MODE_BACKCALC
+        tooltip = (
+            "S_j is computed automatically from the Target Fiber, "
+            "Jacket, OD_c, S_ie and S_ce,i in Back-calc mode"
+            if backcalc
+            else "Jacket draw ratio S_j"
+        )
+        for widget in (self.sjSlider, self.sjEdit):
+            widget.setEnabled(not backcalc)
+            widget.setToolTip(tooltip)
 
     def _refresh_titles(self) -> None:
         unit = self._unit_name()
@@ -777,8 +788,8 @@ class ScalingTab(QWidget):
 
     def _on_mode(self, mode: str) -> None:
         backcalc = mode == MODE_BACKCALC
-        self.backcalcButton.setVisible(backcalc)
         self._reorder_left_pane(backcalc)
+        self._apply_sj_gating()
         self._refresh_titles()
         self._recompute()
 
@@ -802,15 +813,6 @@ class ScalingTab(QWidget):
             # Index 0 is the top "Presets & mode" bar; the boxes then
             # precede stackBox / bridge_box / statusLabel.
             self.left_layout.insertWidget(1 + offset, box)
-
-    def _on_backcalc_solve(self) -> None:
-        """Run the back-calculation (forced, even inside a guard)."""
-        updating = self._updating
-        self._updating = False
-        try:
-            self._recompute()
-        finally:
-            self._updating = updating
 
     def _on_stack_spec(self, _spec: str) -> None:
         self._refresh_stack_label()
@@ -1263,7 +1265,6 @@ class ScalingTab(QWidget):
             if isinstance(spec, str):
                 self.stackSpecCombo.setCurrentText(spec)
             backcalc = self.modeCombo.currentText() == MODE_BACKCALC
-            self.backcalcButton.setVisible(backcalc)
             self._reorder_left_pane(backcalc)
         self._refresh_titles()
         self._refresh_stack_label()

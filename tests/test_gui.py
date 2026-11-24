@@ -1870,7 +1870,6 @@ def test_scaling_backcalc_hides_submode_and_reorders(qapp) -> None:
     assert s.subModeCombo.isHidden()
     assert s.tSleeveEdit.isHidden()
     assert s.subModeCombo.currentText() == SUBMODE_FIXED_JACKET
-    assert s.backcalcButton.isVisibleTo(s.fiberBox)
     back = order((s.fiberBox, s.factorsBox, s.jacketBox, s.caneBox))
     assert back == sorted(back)
     assert back[0] < s.left_layout.indexOf(s.stackBox)
@@ -1883,7 +1882,46 @@ def test_scaling_backcalc_hides_submode_and_reorders(qapp) -> None:
     qapp.processEvents()
     fwd = order((s.caneBox, s.jacketBox, s.factorsBox, s.fiberBox))
     assert fwd == sorted(fwd)
-    assert not s.backcalcButton.isVisibleTo(s.fiberBox)
+    win.close()
+
+
+def test_scaling_tab_has_no_backcalc_button(qapp) -> None:
+    """The redundant 'Solve Back-Calc' button is gone (live recompute)."""
+    win = MainWindow()
+    s = win.scaling_tab
+    assert isinstance(s, ScalingTab)
+    assert not hasattr(s, "backcalcButton")
+    win.close()
+
+
+def test_scaling_backcalc_gates_sj_controls(qapp) -> None:
+    """Back-calc disables S_j (auto-computed); Forward re-enables it."""
+    win = MainWindow()
+    s = win.scaling_tab
+    assert isinstance(s, ScalingTab)
+    assert s.sjSlider.isEnabled()
+    assert s.sjEdit.isEnabled()
+    s.modeCombo.setCurrentText(MODE_BACKCALC)
+    qapp.processEvents()
+    assert not s.sjSlider.isEnabled()
+    assert not s.sjEdit.isEnabled()
+    assert "computed automatically" in s.sjEdit.toolTip()
+    assert "computed automatically" in s.sjSlider.toolTip()
+    # Live back-calc still refreshes the (disabled) S_j edit + slider:
+    # 2-decimal text, slider synced at the x10 factor scale.
+    s.odjEdit.setText("10.5")
+    qapp.processEvents()
+    assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
+    s.dfEdit.setText("0.27")
+    qapp.processEvents()
+    assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
+    assert s.sjSlider.value() == round(read_double(s.sjEdit) * 10)
+    # Switching back to Forward re-enables both S_j controls.
+    s.modeCombo.setCurrentText(MODE_FORWARD)
+    qapp.processEvents()
+    assert s.sjSlider.isEnabled()
+    assert s.sjEdit.isEnabled()
+    assert s.sjEdit.toolTip() == "Jacket draw ratio S_j"
     win.close()
 
 
