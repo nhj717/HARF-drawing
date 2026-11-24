@@ -563,7 +563,7 @@ class ScalingTab(QWidget):
             self.sieStEdit, *self.scestEdits,
         ):
             edit.textChanged.connect(lambda _text: self._recompute())
-        self._wire_factor_slider(self.sjSlider, self.sjEdit, 10.0, 1)
+        self._wire_factor_slider(self.sjSlider, self.sjEdit, 10.0, 2)
         self._wire_factor_slider(self.sieSlider, self.sieEdit, 100.0, 2)
         for slider, edit in zip(
             self.sceSliders, self.sceEdits, strict=True
@@ -705,7 +705,7 @@ class ScalingTab(QWidget):
             if odj is not None:
                 self.odjEdit.setText(f"{odj / sc:.10g}")
             if sj is not None:
-                self.sjEdit.setText(f"{sj:.10g}")
+                self.sjEdit.setText(f"{sj:.2f}")
 
     def _apply_gating(self, nb: int) -> None:
         """Enable only the first ``nb`` ring rows of every ring group."""
@@ -848,7 +848,7 @@ class ScalingTab(QWidget):
                 self.tcEdits[i].setText(f"{t / sc:.10g}")
             self.odjEdit.setText(f"{preset.jacket.OD_j / sc:.10g}")
             self.idjEdit.setText(f"{preset.jacket.ID_j / sc:.10g}")
-            self.sjEdit.setText(f"{preset.factors.S_j:.10g}")
+            self.sjEdit.setText(f"{preset.factors.S_j:.2f}")
             self.sieEdit.setText(f"{preset.factors.S_ie:.10g}")
             for i, s in enumerate(preset.factors.S_ce):
                 self.sceEdits[i].setText(f"{s:.10g}")
@@ -1179,7 +1179,7 @@ class ScalingTab(QWidget):
                     self.dfEdits[i].setText(f"{d / sc:.10g}")
                     self.tfEdits[i].setText(f"{t / sc:.10g}")
             if state.factors is not None:
-                self.sjEdit.setText(f"{state.factors.S_j:.10g}")
+                self.sjEdit.setText(f"{state.factors.S_j:.2f}")
                 self.sieEdit.setText(f"{state.factors.S_ie:.10g}")
                 for i, s in enumerate(state.factors.S_ce):
                     self.sceEdits[i].setText(f"{s:.10g}")

@@ -1348,6 +1348,8 @@ def test_scaling_tab_back_calc_recovers_preset(qapp) -> None:
     assert read_double(s.dcEdits[0]) == pytest.approx(0.45, rel=1e-6)
     assert read_double(s.tcEdits[0]) == pytest.approx(0.05, rel=1e-6)
     assert read_double(s.sjEdit) == pytest.approx(40.0, rel=1e-6)
+    # Back-calc writes S_j with exactly 2 decimals.
+    assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
     assert s._result is not None
     assert s._result.feasibility.all_ok
     win.close()
@@ -1625,9 +1627,15 @@ def test_scaling_factor_slider_sync(qapp) -> None:
     """Slider <-> edit sync, live recompute, no out-of-range clobber."""
     win = MainWindow()
     s = win.scaling_tab
-    # Slider -> edit (S_j formats with 1 decimal, others with 2).
+    # Init / preset-0 load: S_j always displays exactly 2 decimals.
+    assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
+    # Every preset formats S_j with exactly 2 decimals.
+    for i in range(s.presetCombo.count()):
+        s.presetCombo.setCurrentIndex(i)
+        assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
+    # Slider -> edit (S_j formats with 2 decimals, others with 2).
     s.sjSlider.setValue(410)
-    assert s.sjEdit.text() == "41.0"
+    assert s.sjEdit.text() == "41.00"
     s.sieSlider.setValue(250)
     assert s.sieEdit.text() == "2.50"
     s.sceSliders[0].setValue(330)
