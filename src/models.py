@@ -696,6 +696,13 @@ class OptimizationResult:
     def ok(self) -> bool:
         return self.status == SimulationStatus.SUCCESS
 
+    @property
+    def has_parameters(self) -> bool:
+        """True when last-iteration parameters are usable for display."""
+        return self.ok or (
+            math.isfinite(self.Tmax_C) and self.Tmax_C > 0.0
+        )
+
 
 ProgressCallback = Callable[[str, float], None]
 

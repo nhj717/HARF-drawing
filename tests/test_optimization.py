@@ -158,6 +158,10 @@ def test_infeasible_identical_nested_targets():
     assert res.targets is None
     assert res.message
     assert res.result is None
+    # Pre-iteration failure: no last-iteration parameters to display.
+    assert res.has_parameters is False
+    assert res.Tmax_C == 0.0
+    assert res.Pcap == ()
 
     # identical (non-nested) placeholder rings are an input error instead
     bad = replace(inp, rings=(inp.rings[0], inp.rings[0]))
@@ -174,6 +178,59 @@ def test_infeasible_when_pcap_window_excludes_root(default_1ring):
     res = run_optimization(default_1ring, opt)
     assert res.status == SimulationStatus.INFEASIBLE
     assert res.message
+    # Post-iteration failure: the last (Tmax, Pcore) optimum and the
+    # failing ring's last tried pressure survive for display.
+    assert res.has_parameters is True
+    assert opt.Tmax_min_C <= res.Tmax_C <= opt.Tmax_max_C
+    assert opt.Pcore_min <= res.Pcore <= opt.Pcore_max
+    assert len(res.Pcap) == 1
+    assert 2000.0 <= res.Pcap[0] <= 2001.0
+    assert res.Pcap[0] == pytest.approx(res.Pcore + res.DeltaP[0])
+
+
+def test_infeasible_partial_pcap_reports_attempted_rings(
+    default_2ring_nested,
+):
+    """Multi-ring failure keeps solved rings plus the failing attempt."""
+    from dataclasses import replace
+
+    base = default_optimization_inputs(nb_nested=2)
+    opt = replace(
+        base,
+        Pcap_min=(base.Pcap_min[0], 2000.0),
+        Pcap_max=(base.Pcap_max[0], 2001.0),
+    )
+    res = run_optimization(default_2ring_nested, opt)
+    assert res.status == SimulationStatus.INFEASIBLE
+    assert res.message
+    assert res.has_parameters is True
+    assert opt.Tmax_min_C <= res.Tmax_C <= opt.Tmax_max_C
+    assert opt.Pcore_min <= res.Pcore <= opt.Pcore_max
+    # Ring 1 solved; ring 2 reports its last tried window endpoint.
+    assert len(res.Pcap) == 2
+    assert len(res.DeltaP) == 2
+    assert 2000.0 <= res.Pcap[1] <= 2001.0
+    assert res.Pcap[1] == pytest.approx(res.Pcap[0] + res.DeltaP[1])
+    assert res.cost is None
+
+
+def test_infeasible_grade_failure_keeps_parameters(default_1ring):
+    """A Pcore window off the optimum misses the targets, keeps params."""
+    from dataclasses import replace
+
+    opt = replace(
+        default_optimization_inputs(nb_nested=1),
+        Pcore_min=1000.0,
+        Pcore_max=1100.0,
+    )
+    res = run_optimization(default_1ring, opt)
+    assert res.status == SimulationStatus.INFEASIBLE, res.message
+    assert res.has_parameters is True
+    assert opt.Tmax_min_C <= res.Tmax_C <= opt.Tmax_max_C
+    assert opt.Pcore_min <= res.Pcore <= opt.Pcore_max
+    assert len(res.Pcap) == 1
+    assert res.cost is not None and res.cost > 0.0
+    assert res.result is not None
 
 
 def test_optimization_reports_progress(default_1ring):

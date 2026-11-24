@@ -218,7 +218,7 @@ class OptimizationTab(QWidget):
         )
         self.warn_banner.hide()
 
-        solved_box = QGroupBox("Solved parameters")
+        self.solved_box = QGroupBox("Solved parameters")
         self.solvedTmaxLabel = QLabel("Tmax = --")
         self.solvedPcoreLabel = QLabel("Pcore = --")
         self.solvedPcapLabels = [
@@ -230,7 +230,7 @@ class OptimizationTab(QWidget):
             "Maximum axial Rc1/Rcontact of the optimized run "
             "(red when the capillaries touch or overlap).",
         )
-        solved_form = QFormLayout(solved_box)
+        solved_form = QFormLayout(self.solved_box)
         solved_form.addRow(self.solvedTmaxLabel)
         solved_form.addRow(self.solvedPcoreLabel)
         for label in self.solvedPcapLabels:
@@ -268,7 +268,7 @@ class OptimizationTab(QWidget):
         left_layout.addWidget(self.progress_bar)
         left_layout.addWidget(self.status_label)
         left_layout.addWidget(self.warn_banner)
-        left_layout.addWidget(solved_box)
+        left_layout.addWidget(self.solved_box)
         left_layout.addLayout(action_row)
         left_layout.addStretch(1)
 
@@ -462,15 +462,22 @@ class OptimizationTab(QWidget):
         self._result = result
         if result is None:
             return
+        show_params = result.has_parameters
+        self.solved_box.setTitle(
+            "Solved parameters"
+            if (result.ok or not show_params)
+            else "Solved parameters (last iteration)"
+        )
         self.solvedTmaxLabel.setText(
-            f"Tmax = {result.Tmax_C:.6g} C" if result.ok else "Tmax = --"
+            f"Tmax = {result.Tmax_C:.6g} C"
+            if show_params else "Tmax = --"
         )
         self.solvedPcoreLabel.setText(
             f"Pcore = {result.Pcore / 100.0:.6g} mbar"
-            if result.ok else "Pcore = --"
+            if show_params else "Pcore = --"
         )
         for i, label in enumerate(self.solvedPcapLabels):
-            if result.ok and i < len(result.Pcap):
+            if show_params and i < len(result.Pcap):
                 label.setText(
                     f"Pcap{i + 1} = {result.Pcap[i] / 100.0:.6g} mbar"
                 )

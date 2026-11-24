@@ -641,6 +641,62 @@ def test_optimization_failure_banner(window: MainWindow) -> None:
     assert not o.applyButton.isEnabled()
 
 
+def test_optimization_infeasible_displays_last_iteration_params(
+    window: MainWindow,
+) -> None:
+    """Post-iteration INFEASIBLE shows the last-iteration parameters."""
+    o = window.optimization_tab
+    window.capillaries_tab.nestedSpinBox.setValue(3)
+    partial = OptimizationResult(
+        status=SimulationStatus.INFEASIBLE,
+        targets=None,
+        Tmax_C=1806.9,
+        Pcore=1560.0,
+        Pcap=(6340.0,),
+        DeltaP=(4780.0,),
+        message="Ring 2: no pressure difference inside the window.",
+    )
+    o.set_solution(partial)
+    assert o.solved_box.title() == "Solved parameters (last iteration)"
+    assert o.solvedTmaxLabel.text() == "Tmax = 1806.9 C"
+    assert o.solvedPcoreLabel.text() == "Pcore = 15.6 mbar"
+    assert o.solvedPcapLabels[0].text() == "Pcap1 = 63.4 mbar"
+    assert o.solvedPcapLabels[1].text() == "Pcap2 = --"
+    assert not o.applyButton.isEnabled()
+    assert o.warn_banner.isVisibleTo(o)
+    assert o.solvedMaxContactBadge.ratio is None
+
+    # Pre-iteration INFEASIBLE (TargetError) keeps the plain title.
+    bad = run_optimization(
+        default_simulation_inputs(),
+        OptimizationInputs(
+            tf=um_to_m(200.0),  # impossible: tf >> Dcf1
+            Dcf1=um_to_m(110.0),
+            Dcore=um_to_m(156.0),
+        ),
+    )
+    assert bad.status == SimulationStatus.INFEASIBLE
+    assert bad.has_parameters is False
+    o.set_solution(bad)
+    assert o.solved_box.title() == "Solved parameters"
+    assert o.solvedTmaxLabel.text() == "Tmax = --"
+    assert o.solvedPcoreLabel.text() == "Pcore = --"
+    assert o.solvedPcapLabels[0].text() == "Pcap1 = --"
+
+    # A subsequent SUCCESS restores the plain title.
+    o.set_solution(OptimizationResult(
+        status=SimulationStatus.SUCCESS,
+        targets=None,
+        Tmax_C=1806.9,
+        Pcore=1560.0,
+        Pcap=(6340.0, 7100.0, 7300.0),
+        cost=0.0,
+    ))
+    assert o.solved_box.title() == "Solved parameters"
+    assert o.solvedTmaxLabel.text() == "Tmax = 1806.9 C"
+    assert o.solvedPcapLabels[2].text() == "Pcap3 = 73 mbar"
+
+
 # ---------------------------------------------------------------------------
 # A4: JSON / CSV / TXT round-trips, entry point
 # ---------------------------------------------------------------------------

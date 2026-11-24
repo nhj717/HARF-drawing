@@ -690,11 +690,18 @@ def run_optimization(
     ratio_f = targets.Rf / targets.rf
     dJ0 = inputs.delta_J0
 
+    last_tp: tuple[float, float] | None = None
+
     def make_residual(rtol_inner: float, xtol_inner: float):
         def residual(x):
+            nonlocal last_tp
             _check_cancel(cancel_event)
+            t_val = float(x[0])
+            p_val = float(x[1])
+            if math.isfinite(t_val) and math.isfinite(p_val):
+                last_tp = (t_val, p_val)
             proc = inputs.with_process(
-                Tmax_C=float(x[0]), Pcore=float(x[1])
+                Tmax_C=t_val, Pcore=p_val
             )
             tension = solve_initial_tension(
                 proc,
@@ -822,13 +829,16 @@ def run_optimization(
                 strict_bounds=True,
             )
             if not sol.converged:
+                deltas_attempted = list(deltas)
+                if math.isfinite(sol.delta_p):
+                    deltas_attempted.append(sol.delta_p)
                 return OptimizationResult(
                     status=SimulationStatus.INFEASIBLE,
                     targets=targets,
                     Tmax_C=Tmax_star,
                     Pcore=Pcore_star,
-                    Pcap=_pcap(Pcore_star, deltas),
-                    DeltaP=tuple(deltas),
+                    Pcap=_pcap(Pcore_star, deltas_attempted),
+                    DeltaP=tuple(deltas_attempted),
                     tau0=tension.tau0,
                     cost=None,
                     message=sol.message,
@@ -879,6 +889,8 @@ def run_optimization(
         return OptimizationResult(
             status=SimulationStatus.DIVERGED,
             targets=targets,
+            Tmax_C=last_tp[0] if last_tp is not None else 0.0,
+            Pcore=last_tp[1] if last_tp is not None else 0.0,
             message=f"Unexpected internal error: {exc!r}",
             advice="Please report this unexpected failure.",
             elapsed_s=time.perf_counter() - start,
