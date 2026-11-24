@@ -7,7 +7,7 @@ preform, the stage-1 stack and the final microstructured fiber:
   watch the E -> I stage table, feasibility flags and cross-section
   schematics update live.
 * **Back-calc** (fiber -> cane): give a target fiber and recover the
-  cane geometry (fixed-jacket or manual ``S_j`` sub-mode).
+  cane geometry (always fixed jacket + ``OD_c`` given).
 * **Stack tools**: scale the cane up to the stage-1 stack (and back).
 * **Solver bridge**: pull the Jacket / Capillaries / Optimization tab
   state into this tab, or push a solved cane/fiber handoff back.
@@ -65,7 +65,6 @@ from src.scaling import (
     cane_to_stack,
     compute_forward_scaling,
     get_scaling_presets,
-    inverse_jacket_od,
     scaling_to_solver_inputs,
     solve_inverse_cane,
     stack_to_cane,
@@ -95,6 +94,24 @@ _COUPLING_FOR_TEXT = dict(_COUPLING_ITEMS)
 
 _UNIT_ITEMS = ("mm", "µm")
 _STAGE_COLS = ("E", "F", "G", "H", "I")
+# Clear two-line stage-table headers (E-I) with per-column tooltips.
+_STAGE_HEADERS: tuple[str, ...] = (
+    "E: Cane\n(As Built)",
+    "F: Drawn\n(÷ S_c)",
+    "G: ID Exp.\n(× S_ie)",
+    "H: Cap. Exp.\n(× S_ce)",
+    "I: Final\nFiber",
+)
+_STAGE_HEADER_TOOLTIPS: tuple[str, ...] = (
+    "Stage E — the cane as built: rings mounted inside the jacket bore.",
+    "Stage F — the whole cane drawn down by the factor S_c "
+    "(every diameter divided by S_c).",
+    "Stage G — ring-1 bore inflated / elongated by S_ie "
+    "(envelope multiplied by S_ie).",
+    "Stage H — every capillary expanded by its factor S_ce,i "
+    "(bores multiplied by S_ce).",
+    "Stage I — the final fiber geometry (desired or achieved).",
+)
 
 STAGE_ROWS: tuple[tuple[str, str], ...] = (
     ("ζ envelope", "zeta"),
@@ -119,6 +136,7 @@ _LENGTH_ATTRS = frozenset(
 _FLAGS: tuple[tuple[str, str], ...] = (
     ("jacket_valid", "Jacket OD > ID"),
     ("cane_wall_positive", "Cane wall"),
+    ("cane_fits_jacket", "Cane <= ID_j"),
     ("factors_positive", "Factors > 0"),
     ("fiber_walls_positive", "Fiber walls"),
     ("core_positive", "Cores > 0"),
@@ -318,12 +336,26 @@ class ScalingTab(QWidget):
         )
 
         # -- back-calc / stack widgets ---------------------------------------
+        # Back-calculation always runs the FIXED_JACKET sub-mode
+        # (fixed jacket + OD_c given): the sub-mode combo and the
+        # manual-S_j sleeve edit remain as hidden, backward-compatible
+        # attributes (pinned to FIXED_JACKET, never shown).
         self.subModeCombo = QComboBox()
         self.subModeCombo.addItems((SUBMODE_FIXED_JACKET, SUBMODE_MANUAL_SJ))
+        self.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
+        self.subModeCombo.hide()
         self.tSleeveEdit = make_double_edit(
             0.5, 0.0, 1e3,
             tooltip="Cane sleeve wall t_sleeve (manual S_j sub-mode)",
         )
+        self.tSleeveEdit.hide()
+        self.backcalcButton = QPushButton("Solve Back-Calc")
+        self.backcalcButton.setObjectName("btn_accent")
+        self.backcalcButton.setToolTip(
+            "Recover the cane from the target fiber "
+            "(fixed jacket, OD_c given)"
+        )
+        self.backcalcButton.hide()  # visible in Back-calc mode only
         self.stackSpecCombo = QComboBox()
         self.stackSpecCombo.addItems(_STACK_SPECS)
         self.stackParamLabel = QLabel("S_stack (–)")
@@ -369,14 +401,21 @@ class ScalingTab(QWidget):
         self.tableBox = QGroupBox("Stage table")
         table_layout = QVBoxLayout(self.tableBox)
         self.stageTable = QTableWidget(len(STAGE_ROWS), 1 + len(_STAGE_COLS))
-        self.stageTable.setHorizontalHeaderLabels(("Parameter",) + _STAGE_COLS)
+        self.stageTable.setHorizontalHeaderLabels(
+            ("Parameter",) + _STAGE_HEADERS
+        )
         self.stageTable.verticalHeader().setVisible(False)
         self.stageTable.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
         )
         for r, (label, _attr) in enumerate(STAGE_ROWS):
             self.stageTable.setItem(r, 0, QTableWidgetItem(label))
+        for c, tip in enumerate(_STAGE_HEADER_TOOLTIPS, start=1):
+            header_item = self.stageTable.horizontalHeaderItem(c)
+            if header_item is not None:
+                header_item.setToolTip(tip)
         self.stageTable.horizontalHeader().setStretchLastSection(True)
+        self.stageTable.horizontalHeader().setMinimumHeight(40)
         self.stageTable.setColumnWidth(0, 150)
         # Inside the scrollable right pane the table must never collapse
         # into a tiny squished box: reserve the header + every row.
@@ -434,23 +473,16 @@ class ScalingTab(QWidget):
             fiber_rows.append((f"d_f,{i + 1}", self.dfEdits[i]))
             fiber_rows.append((f"t_f,{i + 1}", self.tfEdits[i]))
         fiber_rows.append(("SEM import", self.importFiberSemButton))
+        fiber_rows.append(("Back-calc", self.backcalcButton))
 
         self.caneBox = _form_box("Cane (stage E)", cane_rows)
         self.jacketBox = _form_box(
             "Jacket", [("OD_j", self.odjEdit), ("ID_j", self.idjEdit)]
         )
         self.factorsBox = _form_box("Scaling factors", factors_rows)
-        self.fiberBox = _form_box("Desired fiber (stage I, optional)", fiber_rows)
-
-        self.backcalcBox = QGroupBox("Back-calculation")
-        backcalc_layout = QGridLayout(self.backcalcBox)
-        backcalc_layout.addWidget(QLabel("Sub-mode"), 0, 0)
-        backcalc_layout.addWidget(self.subModeCombo, 0, 1)
-        backcalc_layout.addWidget(QLabel("t_sleeve"), 1, 0)
-        backcalc_layout.addWidget(self.tSleeveEdit, 1, 1)
-        backcalc_layout.setColumnStretch(1, 1)
-        self.backcalcBox.setEnabled(False)
-        self.tSleeveEdit.setEnabled(False)
+        self.fiberBox = _form_box(
+            "Desired fiber (stage I, optional)", fiber_rows
+        )
 
         self.stackBox = QGroupBox("Stage-1 stack")
         stack_grid = QGridLayout(self.stackBox)
@@ -475,17 +507,18 @@ class ScalingTab(QWidget):
         bridge_layout.addWidget(self.pushButton)
 
         left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.addWidget(_form_box("Presets & mode", selector_rows))
-        left_layout.addWidget(self.caneBox)
-        left_layout.addWidget(self.jacketBox)
-        left_layout.addWidget(self.factorsBox)
-        left_layout.addWidget(self.fiberBox)
-        left_layout.addWidget(self.backcalcBox)
-        left_layout.addWidget(self.stackBox)
-        left_layout.addWidget(bridge_box)
-        left_layout.addWidget(self.statusLabel)
-        left_layout.addStretch(1)
+        # Kept as an attribute so _reorder_left_pane can re-insert the
+        # four group boxes on a mode switch without recreating widgets.
+        self.left_layout = QVBoxLayout(left)
+        self.left_layout.addWidget(_form_box("Presets & mode", selector_rows))
+        self.left_layout.addWidget(self.caneBox)
+        self.left_layout.addWidget(self.jacketBox)
+        self.left_layout.addWidget(self.factorsBox)
+        self.left_layout.addWidget(self.fiberBox)
+        self.left_layout.addWidget(self.stackBox)
+        self.left_layout.addWidget(bridge_box)
+        self.left_layout.addWidget(self.statusLabel)
+        self.left_layout.addStretch(1)
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -516,7 +549,7 @@ class ScalingTab(QWidget):
         self.couplingCombo.currentTextChanged.connect(
             lambda _text: self._recompute()
         )
-        self.subModeCombo.currentTextChanged.connect(self._on_submode)
+        self.backcalcButton.clicked.connect(self._on_backcalc_solve)
         self.stackSpecCombo.currentTextChanged.connect(self._on_stack_spec)
         self.ncapSpinBox.valueChanged.connect(
             lambda _value: self._recompute()
@@ -744,13 +777,40 @@ class ScalingTab(QWidget):
 
     def _on_mode(self, mode: str) -> None:
         backcalc = mode == MODE_BACKCALC
-        self.backcalcBox.setEnabled(backcalc)
+        self.backcalcButton.setVisible(backcalc)
+        self._reorder_left_pane(backcalc)
         self._refresh_titles()
         self._recompute()
 
-    def _on_submode(self, submode: str) -> None:
-        self.tSleeveEdit.setEnabled(submode == SUBMODE_MANUAL_SJ)
-        self._recompute()
+    def _reorder_left_pane(self, backcalc: bool) -> None:
+        """Re-insert the four group boxes in mode-dependent order.
+
+        Back-calc leads with the target fiber (what the user fills in
+        first); Forward keeps the natural cane -> jacket -> factors ->
+        fiber flow.  Widgets are re-parented into the same layout, so
+        no signal or value is ever lost.
+        """
+        boxes = (
+            (self.fiberBox, self.factorsBox, self.jacketBox, self.caneBox)
+            if backcalc
+            else (self.caneBox, self.jacketBox, self.factorsBox,
+                  self.fiberBox)
+        )
+        for box in boxes:
+            self.left_layout.removeWidget(box)
+        for offset, box in enumerate(boxes):
+            # Index 0 is the top "Presets & mode" bar; the boxes then
+            # precede stackBox / bridge_box / statusLabel.
+            self.left_layout.insertWidget(1 + offset, box)
+
+    def _on_backcalc_solve(self) -> None:
+        """Run the back-calculation (forced, even inside a guard)."""
+        updating = self._updating
+        self._updating = False
+        try:
+            self._recompute()
+        finally:
+            self._updating = updating
 
     def _on_stack_spec(self, _spec: str) -> None:
         self._refresh_stack_label()
@@ -887,6 +947,7 @@ class ScalingTab(QWidget):
             return None
 
     def _back_calc(self) -> ScalingResult:
+        """Recover the cane from the target fiber (FIXED_JACKET only)."""
         fiber = self._read_fiber()
         jacket = self._read_jacket()
         sc = self._lscale()
@@ -896,48 +957,21 @@ class ScalingTab(QWidget):
         coupling = self.coupling()
         n_cap = self.ncapSpinBox.value()
         od_c_read = read_double(self.odcEdit) * sc
-        manual = self.subModeCombo.currentText() == SUBMODE_MANUAL_SJ
-        sub_mode = (
-            InverseSubMode.MANUAL_SJ if manual else InverseSubMode.FIXED_JACKET
+        cane, S_c = solve_inverse_cane(
+            fiber, jacket, sie, sce,
+            InverseSubMode.FIXED_JACKET, coupling,
+            OD_c=od_c_read, n_cap=n_cap,
         )
-        if sub_mode is InverseSubMode.FIXED_JACKET:
-            cane, S_c = solve_inverse_cane(
-                fiber, jacket, sie, sce, sub_mode, coupling,
-                OD_c=od_c_read, n_cap=n_cap,
-            )
-            odj = jacket.OD_j
-            sj_edit = (
-                S_c if coupling is CO_FED_VACUUM
-                else S_c * jacket.ID_j / od_c_read
-            )
-        else:
-            S_j = read_double(self.sjEdit)
-            t_sleeve = read_double(self.tSleeveEdit) * sc
-            if t_sleeve > 0.0:
-                cane, S_c = solve_inverse_cane(
-                    fiber, jacket, sie, sce, sub_mode, coupling,
-                    t_sleeve=t_sleeve, S_j=S_j, n_cap=n_cap,
-                )
-            else:
-                cane, S_c = solve_inverse_cane(
-                    fiber, jacket, sie, sce, sub_mode, coupling,
-                    OD_c=od_c_read, S_j=S_j, n_cap=n_cap,
-                )
-            odj = inverse_jacket_od(
-                fiber, jacket.ID_j, cane.OD_c, S_j, sie, coupling
-            )
-            sj_edit = S_j
-        self._fill_cane(
-            cane,
-            odj=(odj if sub_mode is InverseSubMode.MANUAL_SJ else None),
-            sj=sj_edit,
+        sj_edit = (
+            S_c if coupling is CO_FED_VACUUM
+            else S_c * jacket.ID_j / od_c_read
         )
-        jacket2 = JacketGeometry(OD_j=odj, ID_j=jacket.ID_j)
+        self._fill_cane(cane, sj=sj_edit)
         factors = ScalingFactors(
             S_j=sj_edit, S_ie=sie, S_ce=sce, coupling=coupling
         )
         return compute_forward_scaling(
-            cane, jacket2, factors, desired_fiber=fiber
+            cane, jacket, factors, desired_fiber=fiber
         )
 
     def _render_result(self, result: ScalingResult) -> None:
@@ -950,6 +984,19 @@ class ScalingTab(QWidget):
         if feasibility.all_ok:
             self._set_status(
                 f"S_c = {result.S_c:.6g}; stages E -> I consistent.", True
+            )
+        elif not feasibility.cane_fits_jacket:
+            # Prominent, specific error: the cane cannot enter the
+            # jacket tube (the schematic renders the collision in red).
+            inv = 1.0 / self._lscale()
+            unit = self._unit_name()
+            stage_e = result.stages["E"]
+            self._set_status(
+                f"Cane does not fit the jacket: OD_c = "
+                f"{stage_e.OD_cane * inv:.6g} {unit} exceeds the jacket "
+                f"bore ID_j = {stage_e.ID_j * inv:.6g} {unit}. "
+                "Reduce OD_c or increase ID_j.",
+                False,
             )
         else:
             self._set_status(
@@ -997,6 +1044,7 @@ class ScalingTab(QWidget):
             ring_bore=tuple(d * scale for d in stage_e.d),
             n_cap=result.n_cap,
             unit=unit,
+            r_cane=stage_e.OD_cane * scale,
         )
         self.fiberCanvas.set_static_geometry(
             f"Final fiber (stage I) [{unit}]",
@@ -1008,6 +1056,7 @@ class ScalingTab(QWidget):
             ring_bore=tuple(d * scale for d in stage_i.d),
             n_cap=result.n_cap,
             unit=unit,
+            r_cane=None,
         )
 
     def _set_status(self, text: str, ok: bool) -> None:
@@ -1173,9 +1222,9 @@ class ScalingTab(QWidget):
         with self._guard():
             self.unitCombo.setCurrentText(state.get("unit", "mm"))
             self.modeCombo.setCurrentText(state.get("mode", MODE_FORWARD))
-            self.subModeCombo.setCurrentText(
-                state.get("submode", SUBMODE_FIXED_JACKET)
-            )
+            # Back-calculation is always FIXED_JACKET now; ignore any
+            # legacy stored sub-mode and keep the combo pinned.
+            self.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
             self.couplingCombo.setCurrentText(
                 state.get("coupling", _COUPLING_ITEMS[0][0])
             )
@@ -1214,10 +1263,8 @@ class ScalingTab(QWidget):
             if isinstance(spec, str):
                 self.stackSpecCombo.setCurrentText(spec)
             backcalc = self.modeCombo.currentText() == MODE_BACKCALC
-            self.backcalcBox.setEnabled(backcalc)
-            self.tSleeveEdit.setEnabled(
-                self.subModeCombo.currentText() == SUBMODE_MANUAL_SJ
-            )
+            self.backcalcButton.setVisible(backcalc)
+            self._reorder_left_pane(backcalc)
         self._refresh_titles()
         self._refresh_stack_label()
         self._apply_gating(self.nestedSpinBox.value())

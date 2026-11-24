@@ -89,6 +89,37 @@ def test_forward_structural_errors_raise():
         compute_forward_scaling(preset.cane, preset.jacket, bad)
 
 
+def test_cane_fits_jacket_flag_and_inverse_guard():
+    """OD_c > ID_j flags the forward pass and blocks the inverse."""
+    preset = get_scaling_presets()[0]
+    # 5% larger than the jacket bore: physically impossible sleeving.
+    fat_cane = replace(preset.cane, OD_c=preset.jacket.ID_j * 1.05)
+    res = compute_forward_scaling(
+        fat_cane, preset.jacket, preset.factors
+    )
+    assert res.feasibility.cane_fits_jacket is False
+    assert res.feasibility.all_ok is False
+    assert any("jacket bore ID_j" in w for w in res.feasibility.warnings)
+    # A well-fitting cane keeps the flag green.
+    ok = compute_forward_scaling(
+        preset.cane, preset.jacket, preset.factors
+    )
+    assert ok.feasibility.cane_fits_jacket is True
+    # FIXED_JACKET back-calculation refuses an oversized cane.
+    base = compute_forward_scaling(
+        preset.cane, preset.jacket, preset.factors
+    )
+    fit = auto_fit_scaling_factors(
+        preset.cane, base.achieved_fiber, preset.jacket
+    )
+    with pytest.raises(ValueError, match="ID_j"):
+        solve_inverse_cane(
+            base.achieved_fiber, preset.jacket, fit.S_ie, fit.S_ce,
+            InverseSubMode.FIXED_JACKET, CO_FED_VACUUM,
+            OD_c=fat_cane.OD_c, n_cap=preset.cane.n_cap,
+        )
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 @pytest.mark.parametrize("coupling", [CO_FED_VACUUM, CouplingMode.LEGACY_EXCEL])
 def test_auto_fit_and_inverse_round_trip(index, coupling):

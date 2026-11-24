@@ -14,6 +14,14 @@ each index the renderer draws:
 Rendering is memoized on ``(result identity, slider index)`` and the
 raster draw is deferred to ``showEvent`` while the widget is hidden, so
 tab switches with unchanged state cost no Matplotlib rasterization.
+
+A compact dark control strip (``nav_row``) provides interactive pan /
+box-zoom (driven by a hidden native ``NavigationToolbar2QT``), ``+`` /
+``-`` zoom steps, ``Reset`` (also double-click), a live cursor
+coordinate readout and Ctrl/Cmd + wheel cursor-centred zoom.  Plain
+wheel in neutral mode keeps scrolling the enclosing scroll area; user
+zoom/pan survives live geometry updates and resets on ``reset_view()``
+or a display-unit change.
 """
 
 from __future__ import annotations
@@ -21,7 +29,10 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import (
+    FigureCanvasQTAgg,
+    NavigationToolbar2QT,
+)
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Wedge
 from matplotlib.ticker import MaxNLocator
@@ -29,6 +40,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -48,6 +60,20 @@ from src.models import SimulationResult
 __all__ = ["CrossSectionCanvas", "compute_capillary_centers"]
 
 _SLIDER_STEPS = 1000
+_ZOOM_STEP = 1.35
+# Cane outer-boundary (OD_c) styling: bright warning red / coral when
+# the cane physically collides with the jacket bore, muted light grey
+# when it fits (r_env stays the inner cane bore boundary).
+_DANGER = "#f87171"
+_MUTED_GREY = "#94a3b8"
+_NAV_QSS = (
+    "QPushButton { color: #b9caca; background: #1c1f2a; "
+    "border: 1px solid #3a494a; border-radius: 3px; "
+    "padding: 2px 10px; font-size: 11px; } "
+    "QPushButton:hover { border-color: #00f5ff; } "
+    "QPushButton:checked { color: #00f5ff; border-color: #00f5ff; "
+    "background: #003739; font-weight: 600; } "
+)
 
 
 def compute_capillary_centers(
@@ -108,6 +134,16 @@ class CrossSectionCanvas(QWidget):
         self._index = 0
         self._last_state_key: tuple | None = None
         self._dirty_draw = False
+        # Interactive view state: user zoom / pan survives live geometry
+        # updates in the same unit, and resets on reset_view(),
+        # double-click or a display-unit change.
+        self._user_zoomed = False
+        self._default_xlim: tuple[float, float] | None = None
+        self._default_ylim: tuple[float, float] | None = None
+        self._user_xlim = (-1.0, 1.0)
+        self._user_ylim = (-1.0, 1.0)
+        self._last_unit: str | None = None
+        self._active_unit = ""
 
         self.figure = Figure(dpi=100)
         self.figure.patch.set_facecolor(BG_DARK)
@@ -138,11 +174,108 @@ class CrossSectionCanvas(QWidget):
         slider_row.addWidget(self.zmSlider, stretch=1)
         slider_row.addWidget(self.z_label)
 
+        # -- interactive pan / zoom control strip ------------------------
+        # A hidden native NavigationToolbar2QT drives real Matplotlib
+        # click-drag pan and aspect-preserving rubber-band box zoom, so
+        # the compact dark buttons below never show the default light
+        # toolbar icons.
+        self._mpl_toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._mpl_toolbar.hide()
+        self.panBtn = QPushButton("Pan")
+        self.panBtn.setCheckable(True)
+        self.zoomBtn = QPushButton("Box Zoom")
+        self.zoomBtn.setCheckable(True)
+        self.zoomInBtn = QPushButton("+")
+        self.zoomOutBtn = QPushButton("\u2212")
+        self.resetBtn = QPushButton("Reset")
+        self.panBtn.setToolTip("Click-drag to pan the view")
+        self.zoomBtn.setToolTip("Drag a rubber-band box to zoom")
+        self.zoomInBtn.setToolTip("Zoom in around the view centre")
+        self.zoomOutBtn.setToolTip("Zoom out around the view centre")
+        self.resetBtn.setToolTip("Restore the default view (or double-click)")
+        self.coordLabel = QLabel("x = --, y = --")
+        self.coordLabel.setStyleSheet(
+            f"color: {TEXT_MUTED}; "
+            f"font-family: '{mono_font_family()}';"
+        )
+        self.nav_row = QWidget()
+        self.nav_row.setStyleSheet(_NAV_QSS)
+        nav_row = QHBoxLayout(self.nav_row)
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
+        for btn in (
+            self.panBtn, self.zoomBtn, self.zoomInBtn,
+            self.zoomOutBtn, self.resetBtn,
+        ):
+            nav_row.addWidget(btn)
+        nav_row.addWidget(self.coordLabel, stretch=1)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.canvas, stretch=1)
+        layout.addWidget(self.nav_row)
         layout.addWidget(self.slider_row)
+        self.panBtn.toggled.connect(self._on_pan_toggled)
+        self.zoomBtn.toggled.connect(self._on_zoom_toggled)
+        # ``_zoom_at`` scales the limit span by ``factor``: a factor
+        # < 1 narrows the span (zoom IN), > 1 widens it (zoom OUT).
+        self.zoomInBtn.clicked.connect(
+            lambda: self._zoom_center(1.0 / _ZOOM_STEP)
+        )
+        self.zoomOutBtn.clicked.connect(
+            lambda: self._zoom_center(_ZOOM_STEP)
+        )
+        self.resetBtn.clicked.connect(self.reset_view)
+        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
+        self.canvas.mpl_connect("scroll_event", self._on_scroll)
+        self.canvas.mpl_connect("button_press_event", self._on_button_press)
         self._draw_empty()
+
+    def _apply_limits(
+        self, x0: float, x1: float, y0: float, y1: float
+    ) -> None:
+        """Set all four axis limits in one go."""
+        self.ax.set_xlim(x0, x1)
+        self.ax.set_ylim(y0, y1)
+
+    def _clear_axes(self, reset_view: bool = False) -> None:
+        """Clear the axes, carrying the user view across the reset.
+
+        Every render ends by applying the recorded default limits, so
+        any view that differs from them at the next clear can only
+        come from interactive pan / box zoom (the hidden nav toolbar)
+        and is preserved.  ``reset_view=True`` (unit change or a fresh
+        result) drops the user view instead.
+        """
+        if reset_view:
+            self._user_zoomed = False
+        else:
+            self._save_user_view()
+        self.ax.clear()
+        self.ax.set_aspect("equal")
+
+    def _save_user_view(self) -> None:
+        self._user_xlim = self.ax.get_xlim()
+        self._user_ylim = self.ax.get_ylim()
+        if (
+            not self._user_zoomed
+            and self._default_xlim is not None
+            and self._default_ylim is not None
+            and (
+                self._user_xlim != self._default_xlim
+                or self._user_ylim != self._default_ylim
+            )
+        ):
+            # Interactive pan / box zoom from the hidden nav toolbar.
+            self._user_zoomed = True
+
+    def _apply_user_reset(self) -> None:
+        """Drop the user view and re-apply the recorded defaults."""
+        self._user_zoomed = False
+        if self._default_xlim is not None:
+            self._apply_limits(
+                *self._default_xlim, *self._default_ylim
+            )
 
     # -- visibility / deferred raster ------------------------------------
     def showEvent(self, event) -> None:  # (Qt override)
@@ -165,6 +298,7 @@ class CrossSectionCanvas(QWidget):
         self._result = result
         self._result_ref = result
         self._last_state_key = None
+        self._apply_user_reset()
         if result is None or len(result.z) < 2 or result.z_end <= 0.0:
             self.zmSlider.setEnabled(False)
             self.zmSlider.setValue(0)
@@ -181,6 +315,98 @@ class CrossSectionCanvas(QWidget):
     def current_index(self) -> int:
         return self._index
 
+    # -- interactive view controls -----------------------------------------
+    def _on_pan_toggled(self, checked: bool) -> None:
+        """Toggle native Matplotlib pan mode (mutually exclusive)."""
+        if checked and self.zoomBtn.isChecked():
+            self.zoomBtn.setChecked(False)
+        self._mpl_toolbar.pan()
+
+    def _on_zoom_toggled(self, checked: bool) -> None:
+        """Toggle native Matplotlib rubber-band box zoom mode."""
+        if checked and self.panBtn.isChecked():
+            self.panBtn.setChecked(False)
+        self._mpl_toolbar.zoom()
+
+    def _zoom_at(self, cx: float, cy: float, factor: float) -> None:
+        """Scale both axes by ``factor`` around the data point (cx, cy)."""
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            self._zoom_center(factor)
+            return
+        x0, x1 = self.ax.get_xlim()
+        y0, y1 = self.ax.get_ylim()
+        self._apply_limits(
+            cx + (x0 - cx) * factor, cx + (x1 - cx) * factor,
+            cy + (y0 - cy) * factor, cy + (y1 - cy) * factor,
+        )
+        self._user_zoomed = True
+        self._finish_render()
+
+    def _zoom_center(self, factor: float) -> None:
+        """Scale both axes by ``factor`` around the current centre."""
+        x0, x1 = self.ax.get_xlim()
+        y0, y1 = self.ax.get_ylim()
+        self._zoom_at((x0 + x1) / 2.0, (y0 + y1) / 2.0, factor)
+
+    def reset_view(self) -> None:
+        """Restore the default symmetric ``±1.15 * r_max`` limits."""
+        self._user_zoomed = False
+        if self._default_xlim is None or self._default_ylim is None:
+            self._finish_render()
+            return
+        self._apply_limits(
+            *self._default_xlim, *self._default_ylim
+        )
+        self._finish_render()
+
+    def _set_default_limits(self, r_max: float) -> None:
+        """Record (and apply) the limits for the freshly drawn content."""
+        limit = float(r_max) * 1.15
+        self._default_xlim = (-limit, limit)
+        self._default_ylim = (-limit, limit)
+        if self._user_zoomed:
+            self._apply_limits(*self._user_xlim, *self._user_ylim)
+        else:
+            self._apply_limits(-limit, limit, -limit, limit)
+
+    def _on_scroll(self, event) -> None:
+        """Ctrl/Cmd + wheel (or plain wheel in pan/zoom mode) zooms."""
+        gui_event = getattr(event, "guiEvent", None)
+        modifiers = (
+            gui_event.modifiers()
+            if gui_event is not None and hasattr(gui_event, "modifiers")
+            else Qt.KeyboardModifier.NoModifier
+        )
+        ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        nav_active = (
+            self.panBtn.isChecked() or self.zoomBtn.isChecked()
+        )
+        if not ctrl and not nav_active:
+            # Plain wheel in neutral mode keeps scrolling the ancestor
+            # QScrollArea untouched.
+            return
+        # Wheel-up zooms IN (narrower span -> factor < 1), wheel-down
+        # zooms OUT (wider span -> factor > 1).
+        factor = 1.0 / _ZOOM_STEP if event.button == "up" else _ZOOM_STEP
+        x, y = event.xdata, event.ydata
+        if x is None or y is None:
+            self._zoom_center(factor)
+        else:
+            self._zoom_at(x, y, factor)
+
+    def _on_button_press(self, event) -> None:
+        if getattr(event, "dblclick", False):
+            self.reset_view()
+
+    def _on_motion(self, event) -> None:
+        """Live cursor coordinate readout in the active display unit."""
+        if event.inaxes is not self.ax or event.xdata is None:
+            return
+        suffix = f" {self._active_unit}" if self._active_unit else ""
+        self.coordLabel.setText(
+            f"x = {event.xdata:.4g}{suffix}, y = {event.ydata:.4g}{suffix}"
+        )
+
     def set_static_geometry(
         self,
         title: str,
@@ -193,6 +419,7 @@ class CrossSectionCanvas(QWidget):
         n_cap: int,
         guide_radius: float | None = None,
         unit: str = "",
+        r_cane: float | None = None,
     ) -> None:
         """Render a static (non-scrubbed) cross-section.
 
@@ -204,7 +431,10 @@ class CrossSectionCanvas(QWidget):
         core + ring-1 outer radius, i.e. capillaries tangent to the
         core) is the ring-1 center circle radius, and the render is
         memoized on the rounded geometry tuple (including ``unit``) so
-        unchanged re-renders cost nothing.
+        unchanged re-renders cost nothing.  ``r_cane`` is the cane outer
+        radius ``OD_c / 2``: when it exceeds the jacket bore the OD_c
+        boundary is drawn in warning red above the cyan jacket annulus
+        so the physical collision is unmistakable.
         """
 
         def rk(value: float) -> float | None:
@@ -216,8 +446,12 @@ class CrossSectionCanvas(QWidget):
             rk(r_core), tuple(rk(v) for v in ring_outer),
             tuple(rk(v) for v in ring_bore), int(n_cap),
             rk(guide_radius) if guide_radius is not None else None,
-            unit,
+            unit, rk(r_cane) if r_cane is not None else None,
         )
+        if unit != self._last_unit:
+            # A display-unit change invalidates any user zoom.
+            self._apply_user_reset()
+            self._last_unit = unit
         if key == self._last_state_key:
             return
         self._last_state_key = key
@@ -226,6 +460,11 @@ class CrossSectionCanvas(QWidget):
         r_bore = float(r_bore)
         r_env = float(r_env)
         r_core = float(r_core)
+        r_cane_val = (
+            float(r_cane)
+            if r_cane is not None and math.isfinite(float(r_cane))
+            else None
+        )
         rings_o = [float(v) for v in ring_outer]
         rings_i = [float(v) for v in ring_bore]
         finite = (
@@ -240,8 +479,7 @@ class CrossSectionCanvas(QWidget):
             self._draw_invalid(title)
             return
 
-        self.ax.clear()
-        self.ax.set_aspect("equal")
+        self._clear_axes()
         # Jacket annulus (or bare outline when the bore is degenerate).
         if 0.0 < r_bore < r_outer:
             self.ax.add_patch(
@@ -287,16 +525,38 @@ class CrossSectionCanvas(QWidget):
         )
         self._draw_capillary_rings(rings_o, rings_i, ring_centers)
 
-        limit = max(r_outer, r_core) * 1.15
-        self.ax.set_xlim(-limit, limit)
-        self.ax.set_ylim(-limit, limit)
+        # Cane outer boundary OD_c, drawn ABOVE the cyan jacket annulus
+        # (zorder 5/6) so any physical overlap is unmistakably visible.
+        if r_cane_val is not None and r_cane_val > 0.0:
+            collision = r_cane_val > r_bore  # OD_c > ID_j
+            color = _DANGER if collision else _MUTED_GREY
+            if r_cane_val > r_env:
+                self.ax.add_patch(
+                    Wedge(
+                        (0.0, 0.0), r_cane_val, 0.0, 360.0,
+                        width=max(r_cane_val - r_env, 1e-9),
+                        facecolor=color, edgecolor="none", alpha=0.10,
+                        zorder=5,
+                    )
+                )
+            self.ax.add_patch(
+                Circle(
+                    (0.0, 0.0), r_cane_val, facecolor="none",
+                    edgecolor=color, lw=1.8, linestyle="--", zorder=6,
+                )
+            )
+
+        r_max = max(r_outer, r_core)
+        if r_cane_val is not None:
+            r_max = max(r_max, r_cane_val)
+        self._set_default_limits(r_max)
         self.ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8)
         self._style_axes(unit)
         self._finish_render()
 
     def _draw_invalid(self, title: str) -> None:
         """Non-finite / degenerate geometry fallback view."""
-        self.ax.clear()
+        self._clear_axes()
         self.ax.text(
             0.5, 0.5, "invalid geometry", ha="center", va="center",
             transform=self.ax.transAxes, fontsize=10, color=TEXT_MUTED,
@@ -305,6 +565,7 @@ class CrossSectionCanvas(QWidget):
         self.ax.set_yticks([])
         self.ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8)
         self._style_axes()
+        self._set_default_limits(1.0)
         self._finish_render()
 
     # -- slots --------------------------------------------------------------
@@ -321,7 +582,7 @@ class CrossSectionCanvas(QWidget):
             self._finish_render()
             return
         self._last_state_key = ("empty",)
-        self.ax.clear()
+        self._clear_axes()
         self.ax.text(
             0.5, 0.5, "Run a computation to scrub the cross-section",
             ha="center", va="center", transform=self.ax.transAxes,
@@ -330,6 +591,7 @@ class CrossSectionCanvas(QWidget):
         self.ax.set_xticks([])
         self.ax.set_yticks([])
         self._style_axes()
+        self._set_default_limits(1.0)
         self._finish_render()
 
     def _style_axes(self, unit: str = "") -> None:
@@ -343,6 +605,7 @@ class CrossSectionCanvas(QWidget):
         self.figure.patch.set_facecolor(BG_DARK)
         self.ax.set_facecolor(SURFACE_LOWEST)
         self.ax.title.set_color(TEXT_MUTED)
+        self._active_unit = unit
         for spine in self.ax.spines.values():
             spine.set_color("#3a494a")
         self.ax.set_xlabel(
@@ -369,24 +632,44 @@ class CrossSectionCanvas(QWidget):
         rings_i: list[float],
         ring_centers: list[list[tuple[float, float]]],
     ) -> None:
-        """Neon capillary rings (one tube per azimuth per ring)."""
+        """Neon capillary rings (one tube per azimuth per ring).
+
+        Each capillary wall is a true data-coordinate annulus (a
+        :class:`~matplotlib.patches.Wedge` of ``width = r_outer -
+        r_bore``), so doubling the wall thickness ``t_i`` doubles the
+        rendered geometric width.  The interior bore is painted back to
+        the clean dark background *before* any nested ring is drawn on
+        top of it (rings render outer-to-inner).
+        """
         for i, centers_i in enumerate(ring_centers):
             neon = RING_FACE_COLORS[i % len(RING_FACE_COLORS)]
             rc_o = rings_o[i]
             rc_i = rings_i[i]
+            wall_t = max(rc_o - rc_i, 0.0)
             for cx, cy in centers_i:
-                self.ax.add_patch(
-                    Circle(
-                        (cx, cy), rc_o, facecolor=neon,
-                        edgecolor=neon, lw=1.2, alpha=0.85,
-                    )
-                )
+                # Clean dark bore underneath (nested rings draw later,
+                # i.e. above this fill).
                 self.ax.add_patch(
                     Circle(
                         (cx, cy), rc_i, facecolor=SURFACE_LOWEST,
-                        edgecolor=neon, lw=0.9,
+                        edgecolor="none",
                     )
                 )
+                if wall_t > 0.0:
+                    self.ax.add_patch(
+                        Wedge(
+                            (cx, cy), rc_o, 0.0, 360.0, width=wall_t,
+                            facecolor=neon, edgecolor=neon,
+                            linewidth=0.2, antialiased=True,
+                        )
+                    )
+                else:
+                    self.ax.add_patch(
+                        Circle(
+                            (cx, cy), rc_o, facecolor="none",
+                            edgecolor=neon, lw=0.9,
+                        )
+                    )
 
     def _refresh(self) -> None:
         result = self._result
@@ -402,8 +685,7 @@ class CrossSectionCanvas(QWidget):
         idx = self._index
         z_mm = float(result.z[idx]) * 1e3
         self.z_label.setText(f"z = {z_mm:.2f} mm")
-        self.ax.clear()
-        self.ax.set_aspect("equal")
+        self._clear_axes()
 
         R = float(result.R[idx]) * 1e6
         r = float(result.r[idx]) * 1e6
@@ -431,9 +713,7 @@ class CrossSectionCanvas(QWidget):
         ring_centers = compute_capillary_centers(r, rings_o, rings_i, n_cap)
         self._draw_capillary_rings(rings_o, rings_i, ring_centers)
 
-        limit = max(R, r) * 1.15
-        self.ax.set_xlim(-limit, limit)
-        self.ax.set_ylim(-limit, limit)
+        self._set_default_limits(max(R, r))
         self.ax.set_title(
             f"Cross-section at z = {z_mm:.2f} mm "
             f"({n_cap} capillaries, {len(ring_centers)} nested ring(s))",

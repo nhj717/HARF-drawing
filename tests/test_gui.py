@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from matplotlib.colors import to_hex
+from matplotlib.patches import Circle, Wedge
 from scipy.special import erf
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -39,6 +41,7 @@ from app.main import main
 from app.main_window import MainWindow
 from app.tabs.tab_scaling import (
     MODE_BACKCALC,
+    MODE_FORWARD,
     SUBMODE_FIXED_JACKET,
     ScalingTab,
 )
@@ -1795,4 +1798,175 @@ def test_scaling_tab_canvas_labels_never_clip(qapp) -> None:
     finally:
         logger.removeHandler(handler)
     assert not messages, f"findfont warnings: {messages}"
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# A11: cane/jacket overlap feasibility, back-calc UX & canvas interactivity
+# ---------------------------------------------------------------------------
+
+
+def test_scaling_tab_cane_overlaps_jacket(qapp) -> None:
+    """OD_c > ID_j flips the badges, status and renders the collision."""
+    win = MainWindow()
+    s = win.scaling_tab
+    s.idjEdit.setText("3.0")  # jacket bore smaller than the 3.8 mm cane
+    qapp.processEvents()
+    assert s._result is not None
+    assert s._result.feasibility.cane_fits_jacket is False
+    assert s._result.feasibility.all_ok is False
+    assert s._flag_badges["cane_fits_jacket"].is_ok is False
+    assert s.allOkBadge.is_ok is False
+    text = s.statusLabel.text()
+    assert "OD_c" in text and "ID_j" in text
+    # The cane schematic draws the OD_c boundary overlapping the
+    # jacket bore, in warning red and above the cyan jacket annulus.
+    scale = 500.0  # metres (diameters) -> displayed radii (mm)
+    stage_e = s._result.stages["E"]
+    r_cane = stage_e.OD_cane * scale
+    assert r_cane > stage_e.ID_j * scale
+    boundaries = [
+        p for p in s.caneCanvas.ax.patches
+        if isinstance(p, Circle)
+        and math.isclose(p.get_radius(), r_cane, rel_tol=1e-9)
+    ]
+    assert boundaries
+    assert to_hex(boundaries[0].get_edgecolor()) == "#f87171"
+    assert boundaries[0].get_zorder() > 1
+    # The default view bounds now include the oversized cane.
+    assert s.caneCanvas.ax.get_xlim()[1] >= r_cane
+    # Back to a fitting cane: flag and badges turn green again.
+    s.idjEdit.setText("4.0")
+    qapp.processEvents()
+    assert s._result is not None
+    assert s._result.feasibility.cane_fits_jacket is True
+    assert s.allOkBadge.is_ok is True
+    win.close()
+
+
+def test_scaling_backcalc_hides_submode_and_reorders(qapp) -> None:
+    """Back-calc hides the sub-mode row and leads with the fiber box."""
+    win = MainWindow()
+    s = win.scaling_tab
+
+    def order(boxes):
+        return [s.left_layout.indexOf(b) for b in boxes]
+
+    # Forward mode: cane < jacket < factors < fiber, above the stack.
+    fwd = order((s.caneBox, s.jacketBox, s.factorsBox, s.fiberBox))
+    assert fwd == sorted(fwd)
+    assert all(i >= 0 for i in fwd)
+
+    s.modeCombo.setCurrentText(MODE_BACKCALC)
+    qapp.processEvents()
+    assert s.subModeCombo.isHidden()
+    assert s.tSleeveEdit.isHidden()
+    assert s.subModeCombo.currentText() == SUBMODE_FIXED_JACKET
+    assert s.backcalcButton.isVisibleTo(s.fiberBox)
+    back = order((s.fiberBox, s.factorsBox, s.jacketBox, s.caneBox))
+    assert back == sorted(back)
+    assert back[0] < s.left_layout.indexOf(s.stackBox)
+    # The pinned FIXED_JACKET back-calculation still recovers a
+    # consistent preset cane.
+    assert s._result is not None
+    assert s._result.feasibility.all_ok
+
+    s.modeCombo.setCurrentText(MODE_FORWARD)
+    qapp.processEvents()
+    fwd = order((s.caneBox, s.jacketBox, s.factorsBox, s.fiberBox))
+    assert fwd == sorted(fwd)
+    assert not s.backcalcButton.isVisibleTo(s.fiberBox)
+    win.close()
+
+
+def test_stage_table_descriptive_headers(qapp) -> None:
+    """Stage table E-I headers are two-line, descriptive and tipped."""
+    win = MainWindow()
+    s = win.scaling_tab
+    for col, prefix in enumerate(("E:", "F:", "G:", "H:", "I:"), 1):
+        item = s.stageTable.horizontalHeaderItem(col)
+        assert item is not None
+        text = item.text()
+        assert text.startswith(prefix)
+        assert "\n" in text  # two-line header, not a bare single letter
+        assert item.toolTip()
+    assert s.stageTable.horizontalHeader().minimumHeight() >= 40
+    win.close()
+
+
+def test_cross_section_capillary_walls_are_wedges(qapp) -> None:
+    """Capillary walls render as true data-coordinate Wedge annuli."""
+    win = MainWindow()
+    s = win.scaling_tab
+    assert s._result is not None
+    scale = 500.0  # metres (diameters) -> displayed radii (mm)
+    for view, stage in (
+        (s.caneCanvas, s._result.stages["E"]),
+        (s.fiberCanvas, s._result.stages["I"]),
+    ):
+        wedges = [p for p in view.ax.patches if isinstance(p, Wedge)]
+        assert wedges
+        r_outer = stage.Delta[0] * scale
+        r_bore = stage.d[0] * scale
+        # Matplotlib 3.11 removed Wedge.get_radius()/get_width();
+        # the public attributes ``r`` / ``width`` are the API.
+        ring1 = [
+            w for w in wedges
+            if math.isclose(w.r, r_outer, rel_tol=1e-9)
+        ]
+        assert ring1
+        # The Wedge annulus width equals the physical wall thickness
+        # (doubling t_i would double the rendered geometric width).
+        for w in ring1:
+            assert w.width == pytest.approx(
+                r_outer - r_bore, rel=1e-9
+            )
+        # The capillary bores are clean dark background circles.
+        bores = [
+            p for p in view.ax.patches
+            if isinstance(p, Circle)
+            and math.isclose(p.get_radius(), r_bore, rel_tol=1e-9)
+        ]
+        assert bores
+    win.close()
+
+
+def test_cross_section_canvas_zoom_controls(qapp) -> None:
+    """+/- zoom, user-zoom persistence and Reset restore defaults."""
+    win = MainWindow()
+    s = win.scaling_tab
+    view = s.caneCanvas
+    assert not view.slider_row.isVisibleTo(view)
+    assert view.nav_row.isVisibleTo(view)
+    ax = view.ax
+    width0 = ax.get_xlim()[1] - ax.get_xlim()[0]
+    # "+" narrows the view, "-" widens it.
+    view.zoomInBtn.click()
+    nx = ax.get_xlim()
+    assert (nx[1] - nx[0]) < width0
+    view.zoomOutBtn.click()
+    view.zoomOutBtn.click()
+    wx = ax.get_xlim()
+    assert (wx[1] - wx[0]) > width0
+    # A live geometry update in the same unit preserves the user zoom.
+    view.zoomInBtn.click()
+    zx, zy = ax.get_xlim(), ax.get_ylim()
+    s.sieEdit.setText("1.7")
+    qapp.processEvents()
+    assert ax.get_xlim() == zx
+    assert ax.get_ylim() == zy
+    assert view._user_zoomed
+    # Reset restores the exact default +/-1.15 * r_max limits.
+    view.resetBtn.click()
+    assert s._result is not None
+    stage_e = s._result.stages["E"]
+    expected = max(
+        stage_e.OD_j, stage_e.D_core, stage_e.OD_cane
+    ) * 500.0 * 1.15
+    rx, ry = ax.get_xlim(), ax.get_ylim()
+    assert rx[1] == pytest.approx(expected, rel=1e-9)
+    assert rx[0] == pytest.approx(-expected, rel=1e-9)
+    assert ry[1] == pytest.approx(expected, rel=1e-9)
+    assert ry[0] == pytest.approx(-expected, rel=1e-9)
+    assert not view._user_zoomed
     win.close()

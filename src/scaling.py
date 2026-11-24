@@ -280,6 +280,11 @@ _FLAG_MESSAGES: tuple[tuple[str, str], ...] = (
         "envelope zeta_E.",
     ),
     (
+        "cane_fits_jacket",
+        "Cane OD_c exceeds jacket bore ID_j (cane cannot fit inside "
+        "jacket tube).",
+    ),
+    (
         "factors_positive",
         "All scaling factors (S_j, S_ie, S_ce) must be positive.",
     ),
@@ -318,6 +323,7 @@ class ScalingFeasibility:
     capillary_gap_positive: bool
     jacket_area_conserved: bool
     ring_areas_conserved: bool
+    cane_fits_jacket: bool = True
 
     @property
     def all_ok(self) -> bool:
@@ -330,6 +336,7 @@ class ScalingFeasibility:
             and self.capillary_gap_positive
             and self.jacket_area_conserved
             and self.ring_areas_conserved
+            and self.cane_fits_jacket
         )
 
     @property
@@ -513,6 +520,9 @@ def compute_forward_scaling(
                 Delta_H, d_H, Delta_E, d_E, strict=True
             )
         ),
+        # Physical sleeving check: the cane must fit inside the jacket
+        # bore.  Never raises -- the schematic renders the collision.
+        cane_fits_jacket=cane.OD_c <= jacket.ID_j + 1e-12,
     )
     return ScalingResult(
         stages={
@@ -633,6 +643,10 @@ def solve_inverse_cane(
         _require(
             OD_c is not None,
             "FIXED_JACKET requires the cane outer diameter OD_c.",
+        )
+        _require(
+            float(OD_c) <= jacket.ID_j,
+            "Cane OD_c must not exceed jacket bore ID_j.",
         )
         if coupling is CouplingMode.LEGACY_EXCEL:
             S_j_val = jacket.OD_j / math.sqrt(B)
