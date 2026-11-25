@@ -67,13 +67,19 @@ from src.models import (
     OptimizationResult,
     SimulationResult,
     SimulationStatus,
+    TargetError,
+    compute_derived_targets,
     default_optimization_inputs,
     default_simulation_inputs,
     m_per_s_to_m_per_min,
     mbar_to_pa,
     um_to_m,
 )
-from src.scaling import compute_forward_scaling, get_scaling_presets
+from src.scaling import (
+    ScalingError,
+    compute_forward_scaling,
+    get_scaling_presets,
+)
 from src.sem_metrology import ScaleCalibration
 from src.solvers import run_direct_simulation, run_optimization
 
@@ -1444,6 +1450,78 @@ def test_scaling_tab_push_pull_round_trip(window: MainWindow) -> None:
     s.pushButton.click()
     assert read_double(j.D0Edit) == pytest.approx(handoff.D0 * 1e3, rel=1e-6)
     assert read_double(j.d0Edit) == pytest.approx(d0_before, rel=1e-6)
+
+
+def test_scaling_tab_blocks_invalid_push(window: MainWindow) -> None:
+    """An invalid cane edit disables Push and never corrupts the tabs."""
+    s = window.scaling_tab
+    j = window.jacket_tab
+    c = window.capillaries_tab
+    o = window.optimization_tab
+    assert s.pushButton.isEnabled()
+    snap = (
+        j.D0Edit.text(), j.d0Edit.text(),
+        c.ncapSpinBox.value(), c.nestedSpinBox.value(),
+        c.dcEdits[0].text(), c.dccEdits[0].text(),
+        o.tfEdit.text(), o.Dcf1Edit.text(), o.DcoreEdit.text(),
+    )
+    # Cane OD beyond the jacket bore: the schematic renders the
+    # collision, but the solver handoff must be refused.
+    s.odcEdit.setText("9.5")
+    assert not s.pushButton.isEnabled()
+    assert s.pushButton.toolTip()
+    with pytest.raises(ScalingError):
+        s.build_handoff()
+    # A bypassed push leaves every solver tab untouched.
+    window._on_scaling_push()
+    assert j.D0Edit.text() == snap[0]
+    assert j.d0Edit.text() == snap[1]
+    assert c.ncapSpinBox.value() == snap[2]
+    assert c.nestedSpinBox.value() == snap[3]
+    assert c.dcEdits[0].text() == snap[4]
+    assert c.dccEdits[0].text() == snap[5]
+    assert o.tfEdit.text() == snap[6]
+    assert o.Dcf1Edit.text() == snap[7]
+    assert o.DcoreEdit.text() == snap[8]
+    # Restoring the cane re-enables a valid push.
+    s.odcEdit.setText("3.8")
+    assert s.pushButton.isEnabled()
+    handoff = s.build_handoff()
+    assert handoff.D0 > handoff.d0 > 0.0
+
+
+def test_scaling_push_rolls_back_on_solver_validation_failure(
+    window: MainWindow, monkeypatch
+) -> None:
+    """A solver-side validation failure restores the previous values."""
+    s = window.scaling_tab
+    j = window.jacket_tab
+    c = window.capillaries_tab
+    o = window.optimization_tab
+    before = (
+        j.D0Edit.text(), j.d0Edit.text(),
+        c.ncapSpinBox.value(), c.nestedSpinBox.value(),
+        c.dcEdits[0].text(), o.tfEdit.text(),
+    )
+
+    def _boom(inputs, opt):
+        raise TargetError("synthetic derived-target failure")
+
+    monkeypatch.setattr("app.main_window.compute_derived_targets", _boom)
+    s.pushButton.click()
+    assert j.D0Edit.text() == before[0]
+    assert j.d0Edit.text() == before[1]
+    assert c.ncapSpinBox.value() == before[2]
+    assert c.nestedSpinBox.value() == before[3]
+    assert c.dcEdits[0].text() == before[4]
+    assert o.tfEdit.text() == before[5]
+    assert "Push rejected" in window.statusBar().currentMessage()
+    # The rolled-back tabs remain fully solver-consistent.
+    inputs = window.build_inputs()
+    inputs.validate()
+    opt = o.to_inputs(inputs.nb_nested)
+    opt.validate(inputs.nb_nested)
+    compute_derived_targets(inputs, opt)
 
 
 def test_scaling_ui_state_round_trip(qapp, tmp_path) -> None:

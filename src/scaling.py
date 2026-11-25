@@ -30,6 +30,7 @@ from src.models import (
     SimulationInputs,
     compute_derived_targets,
     mm_to_m,
+    r_contact_radius,
 )
 
 __all__ = [
@@ -917,21 +918,84 @@ def scaling_to_solver_inputs(
     fiber: FiberGeometry,
     coupling: CouplingMode = CO_FED_VACUUM,
 ) -> SolverHandoff:
-    """Map a scaling result onto the Jacket/Capillaries/Optimization tabs."""
+    """Map a scaling result onto the Jacket/Capillaries/Optimization tabs.
+
+    Fully validated: raises :class:`ScalingError` -- before any solver
+    tab is touched -- whenever the geometry could not produce a
+    consistent solver state (invalid jacket / cane nesting, contact
+    overlap of the ring-1 capillaries, a non-positive draw-down
+    ``wf <= w0`` or non-finite dimensions).  The only tolerated
+    exception is the legacy thin cane wall (``OD_c <= zeta_c`` under
+    ``LEGACY_EXCEL``, matching the reference spreadsheet).
+    """
     nb = len(cane.d_c)
     _require(
         len(cane.t_c) == nb and len(fiber.d_f) >= 1 and len(fiber.t_f) >= 1,
         "ring-count mismatch in the solver handoff.",
     )
+    # -- jacket --------------------------------------------------------------
+    _require(
+        math.isfinite(jacket.OD_j)
+        and math.isfinite(jacket.ID_j)
+        and jacket.OD_j > jacket.ID_j > 0.0,
+        f"Jacket must satisfy OD_j > ID_j > 0 "
+        f"(got OD_j={jacket.OD_j}, ID_j={jacket.ID_j}).",
+    )
+    # -- cane ----------------------------------------------------------------
+    _require(
+        math.isfinite(cane.OD_c) and cane.OD_c > 0.0,
+        f"OD_c must be finite and positive (got {cane.OD_c}).",
+    )
+    _require(
+        cane.OD_c <= jacket.ID_j + 1e-12,
+        f"Cane does not fit the jacket bore: OD_c={cane.OD_c} > "
+        f"ID_j={jacket.ID_j}.",
+    )
+    _require(
+        math.isfinite(cane.D_core_c) and cane.D_core_c > 0.0,
+        f"Cane core diameter must be positive (got {cane.D_core_c}).",
+    )
+    zeta_c = cane.zeta_c
+    _require(
+        math.isfinite(zeta_c) and zeta_c > 0.0,
+        f"Cane structure envelope zeta_c must be positive (got {zeta_c}).",
+    )
     for i in range(nb):
+        _require(
+            math.isfinite(cane.d_c[i]) and math.isfinite(cane.t_c[i]),
+            f"Cane ring {i + 1} dimensions must be finite.",
+        )
         _require(
             cane.Delta_c[i] > cane.d_c[i] > 0.0,
             f"Ring {i + 1} must satisfy Delta_c > d_c > 0.",
         )
+        if i:
+            _require(
+                cane.Delta_c[i] < cane.d_c[i - 1],
+                f"Cane ring {i + 1} does not nest inside the ring-{i} "
+                f"bore: Delta_c,{i + 1}={cane.Delta_c[i]} >= "
+                f"d_c,{i}={cane.d_c[i - 1]}.",
+            )
+    if cane.n_cap >= 2:
+        # Ring-1 capillaries sit between the core (D_core_c) and the
+        # jacket bore (d0 = zeta_c); they must not crowd the core.
+        r_contact = r_contact_radius(zeta_c / 2.0, cane.n_cap)
+        _require(
+            math.isfinite(r_contact)
+            and cane.Delta_c[0] / 2.0 <= r_contact,
+            f"Ring-1 capillaries overlap: Delta_c,1/2="
+            f"{cane.Delta_c[0] / 2.0} > contact radius {r_contact} "
+            f"(n_cap={cane.n_cap}).",
+        )
+    # -- solver jacket state (D0, d0) ------------------------------------------
     if coupling is CouplingMode.LEGACY_EXCEL:
-        _require(jacket.ID_j > 0.0, "ID_j must be positive.")
         D0 = jacket.OD_j * cane.OD_c / jacket.ID_j
     else:
+        _require(
+            cane.OD_c > zeta_c,
+            f"Cane wall is non-positive: OD_c={cane.OD_c} <= "
+            f"zeta_c={zeta_c} under the fed-vacuum coupling.",
+        )
         radicand = jacket.OD_j**2 - jacket.ID_j**2 + cane.OD_c**2
         _require(
             radicand > 0.0,
@@ -939,25 +1003,63 @@ def scaling_to_solver_inputs(
             f"= {radicand:.6g} <= 0.",
         )
         D0 = math.sqrt(radicand)
-    Dcf1 = fiber.d_f[0] + 2.0 * fiber.t_f[0]
     _require(
-        math.isfinite(fiber.t_f[0]) and fiber.t_f[0] > 0.0,
-        f"Fiber wall thickness t_f must be positive (got {fiber.t_f[0]}).",
+        math.isfinite(D0) and D0 > zeta_c,
+        f"Solver jacket must satisfy D0 > d0 (got D0={D0}, d0={zeta_c}).",
     )
+    # -- fiber --------------------------------------------------------------
+    for i in range(len(fiber.d_f)):
+        _require(
+            math.isfinite(fiber.d_f[i]) and math.isfinite(fiber.t_f[i]),
+            f"Fiber ring {i + 1} dimensions must be finite.",
+        )
+        _require(
+            fiber.Delta_f[i] > fiber.d_f[i] > 0.0,
+            f"Fiber ring {i + 1} must satisfy Delta_f > d_f > 0.",
+        )
+        if i:
+            _require(
+                fiber.Delta_f[i] < fiber.d_f[i - 1],
+                f"Fiber ring {i + 1} does not nest inside the ring-{i} "
+                f"bore.",
+            )
     _require(
-        math.isfinite(Dcf1) and Dcf1 > 0.0,
-        f"Fiber ring-1 outer diameter must be positive (got {Dcf1}).",
+        math.isfinite(fiber.D_f) and fiber.D_f > 0.0,
+        f"Fiber outer diameter must be positive (got {fiber.D_f}).",
     )
     _require(
         math.isfinite(fiber.D_core_f) and fiber.D_core_f > 0.0,
         f"Fiber core diameter must be positive (got {fiber.D_core_f}).",
     )
+    tf = fiber.t_f[0]
+    Dcf1 = fiber.d_f[0] + 2.0 * tf
+    _require(
+        math.isfinite(tf) and tf > 0.0,
+        f"Fiber wall thickness t_f must be positive (got {tf}).",
+    )
+    _require(
+        math.isfinite(Dcf1) and Dcf1 > 0.0,
+        f"Fiber ring-1 outer diameter must be positive (got {Dcf1}).",
+    )
+    # Positive draw-down (wf > w0, the compute_derived_targets
+    # invariant): the cane ring-1 silica area must exceed the fiber
+    # ring-1 annulus area -- wf = (Rc0^2-rc0^2) w0 / (Rcf^2-rcf^2).
+    area_c1 = cane.Delta_c[0] ** 2 - cane.d_c[0] ** 2
+    area_f1 = Dcf1**2 - fiber.d_f[0] ** 2
+    _require(
+        math.isfinite(area_c1)
+        and math.isfinite(area_f1)
+        and area_c1 > area_f1,
+        f"Non-positive draw-down (wf <= w0): cane ring-1 silica area "
+        f"{area_c1:.6g} m^2 must exceed the fiber ring-1 annulus "
+        f"{area_f1:.6g} m^2.",
+    )
     return SolverHandoff(
         D0=D0,
-        d0=cane.zeta_c,
+        d0=zeta_c,
         D_c0=cane.Delta_c,
         d_c0=cane.d_c,
-        tf=fiber.t_f[0],
+        tf=tf,
         Dcf1=Dcf1,
         Dcore=fiber.D_core_f,
         n_cap=cane.n_cap,

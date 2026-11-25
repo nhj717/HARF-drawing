@@ -934,12 +934,16 @@ class ScalingTab(QWidget):
         try:
             result = self._compute_scaling()
             if result is None:
+                # Never leave a stale result behind an errored state.
+                self._result = None
                 for badge in self._flag_badges.values():
                     badge.set_state(None)
                 self.allOkBadge.set_state(None)
+                self._update_push_state()
                 return
             self._result = result
             self._render_result(result)
+            self._update_push_state()
         finally:
             if not self._restoring:
                 # A user-driven change: let MainWindow debounce-save it.
@@ -1149,18 +1153,58 @@ class ScalingTab(QWidget):
         )
 
     # -- solver bridge ---------------------------------------------------------
-    def build_handoff(self) -> SolverHandoff:
-        """The current cane / jacket / fiber as solver-tab inputs."""
+    def _handoff_from(self, result: ScalingResult) -> SolverHandoff:
+        """Build the handoff from the live edits plus a scaling result.
+
+        The desired fiber takes precedence when fully specified;
+        otherwise the (fresh) result fiber is used.
+        """
         fiber = self._fiber_given()
-        if fiber is None and self._result is not None:
-            fiber = self._result.fiber
         if fiber is None:
-            raise ScalingError(
-                "No fiber geometry available for the solver handoff."
-            )
+            fiber = result.fiber
         return scaling_to_solver_inputs(
             self._read_cane(), self._read_jacket(), fiber, self.coupling()
         )
+
+    def _validate_push_candidate(self) -> tuple[bool, str]:
+        """Whether the current state can safely be pushed to the solver."""
+        if self._result is None:
+            return False, (
+                "No scaling result: fix the input errors shown in the "
+                "status line before pushing."
+            )
+        try:
+            self._handoff_from(self._result)
+        except ScalingError as exc:
+            return False, f"Cannot push to the solver tabs: {exc}"
+        return True, (
+            "Push the cane / jacket / fiber geometry to the solver tabs."
+        )
+
+    def _update_push_state(self) -> None:
+        """Gate the Push button on the validity of the current state."""
+        ok, tip = self._validate_push_candidate()
+        self.pushButton.setEnabled(ok)
+        self.pushButton.setToolTip(tip)
+
+    def build_handoff(self) -> SolverHandoff:
+        """The current cane / jacket / fiber as solver-tab inputs.
+
+        Syncs ``self._result`` with the live edits first (a stale
+        result previously leaked an outdated fiber) and raises
+        :class:`ScalingError` when the current state cannot produce a
+        consistent solver state.
+        """
+        self._recompute()
+        if self._result is None:
+            raise ScalingError(
+                "No scaling result available for the solver handoff."
+            )
+        try:
+            return self._handoff_from(self._result)
+        except ScalingError:
+            self._update_push_state()
+            raise
 
     def apply_pulled(self, state) -> None:
         """Fill this tab from the solver tabs (via ``PulledScalingState``)."""

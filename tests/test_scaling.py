@@ -22,6 +22,7 @@ from src.models import (
 )
 from src.scaling import (
     CO_FED_VACUUM,
+    LEGACY_EXCEL,
     CaneGeometry,
     CouplingMode,
     FiberGeometry,
@@ -281,3 +282,77 @@ def test_config_json_scaling_ui_state(tmp_path):
     state = {"scaling": {"unit": "µm", "sie": "1.75"}}
     save_config_json(inputs, opt, path, ui_state=state)
     assert read_ui_state(path)["scaling"] == {"unit": "µm", "sie": "1.75"}
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3])
+def test_solver_handoff_accepts_all_presets(index):
+    """Every preset (incl. the legacy thin-wall cane) maps onto the tabs."""
+    preset = get_scaling_presets()[index]
+    res = compute_forward_scaling(preset.cane, preset.jacket, preset.factors)
+    handoff = scaling_to_solver_inputs(
+        preset.cane,
+        preset.jacket,
+        res.achieved_fiber,
+        preset.factors.coupling,
+    )
+    assert handoff.D0 > handoff.d0 > 0.0
+    assert all(
+        D > d > 0.0
+        for D, d in zip(handoff.D_c0, handoff.d_c0, strict=True)
+    )
+    assert handoff.Dcf1 > handoff.tf > 0.0
+    assert handoff.Dcore > 0.0
+
+
+def test_solver_handoff_rejects_invalid_geometry():
+    """Each hard geometry violation raises a descriptive ScalingError."""
+    preset = get_scaling_presets()[0]
+    res = compute_forward_scaling(preset.cane, preset.jacket, preset.factors)
+    cane, jacket, fiber = preset.cane, preset.jacket, res.achieved_fiber
+    coupling = preset.factors.coupling
+
+    def check(cane=cane, jacket=jacket, fiber=fiber) -> None:
+        with pytest.raises(ScalingError):
+            scaling_to_solver_inputs(cane, jacket, fiber, coupling)
+
+    # Jacket annulus closed (OD_j <= ID_j).
+    check(jacket=replace(jacket, OD_j=jacket.ID_j * 0.999))
+    # Non-positive cane outer diameter.
+    check(cane=replace(cane, OD_c=-1e-3))
+    # Cane does not fit the jacket bore (OD_c > ID_j).
+    check(cane=replace(cane, OD_c=jacket.ID_j * 1.5))
+    # Non-positive cane core.
+    check(cane=replace(cane, D_core_c=0.0))
+    # Thin cane wall under the fed-vacuum coupling (OD_c <= zeta_c).
+    check(cane=replace(cane, OD_c=cane.zeta_c * 0.999))
+    # Ring-1 capillaries crowd the core (contact-radius overlap).
+    check(cane=replace(cane, d_c=(1.3e-3,), t_c=(0.15e-3,)))
+    # Non-positive draw-down (wf <= w0): fiber ring-1 area swamps cane.
+    check(fiber=replace(fiber, d_f=(fiber.d_f[0] * 50,),
+                        t_f=(fiber.t_f[0] * 50,)))
+
+    two = get_scaling_presets()[1]
+    res2 = compute_forward_scaling(two.cane, two.jacket, two.factors)
+    # Nested cane rings out of order (Delta_c,2 >= d_c,1).
+    check(cane=replace(two.cane, d_c=two.cane.d_c[::-1],
+                       t_c=two.cane.t_c[::-1]))
+    # Nested fiber rings out of order (Delta_f,2 >= d_f,1).
+    check(fiber=replace(res2.achieved_fiber,
+                        d_f=res2.achieved_fiber.d_f[::-1],
+                        t_f=res2.achieved_fiber.t_f[::-1]))
+
+
+def test_solver_handoff_coupling_wall_rule():
+    """LEGACY tolerates OD_c < zeta_c; the fed-vacuum coupling refuses."""
+    preset = get_scaling_presets()[3]
+    assert preset.cane.OD_c < preset.cane.zeta_c  # thin legacy cane wall
+    res = compute_forward_scaling(preset.cane, preset.jacket, preset.factors)
+    assert res.feasibility.cane_wall_positive is False
+    handoff = scaling_to_solver_inputs(
+        preset.cane, preset.jacket, res.achieved_fiber, LEGACY_EXCEL
+    )
+    assert handoff.D0 > handoff.d0 > 0.0
+    with pytest.raises(ScalingError, match="zeta_c"):
+        scaling_to_solver_inputs(
+            preset.cane, preset.jacket, res.achieved_fiber, CO_FED_VACUUM
+        )

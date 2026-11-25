@@ -41,6 +41,7 @@ from src.io_utils import (
 from src.models import (
     OptimizationResult,
     SimulationInputs,
+    compute_derived_targets,
     default_optimization_inputs,
     default_simulation_inputs,
 )
@@ -319,7 +320,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Solver state pulled into Cane & Stack.")
 
     def _on_scaling_push(self) -> None:
-        """Apply the scaling handoff to the solver tabs (cane -> fiber)."""
+        """Apply the scaling handoff to the solver tabs (cane -> fiber).
+
+        Transactional: the touched solver-tab widgets are snapshotted
+        and restored -- with an error message -- when the pushed state
+        fails solver-side validation (``inputs.validate()``,
+        ``opt.validate()`` or ``compute_derived_targets()``).
+        """
         try:
             handoff = self.scaling_tab.build_handoff()
         except (TypeError, ValueError):  # ScalingError subclasses ValueError
@@ -330,6 +337,31 @@ class MainWindow(QMainWindow):
         j = self.jacket_tab
         c = self.capillaries_tab
         o = self.optimization_tab
+        snapshot = (
+            j.D0Edit.text(),
+            j.d0Edit.text(),
+            c.ncapSpinBox.value(),
+            c.nestedSpinBox.value(),
+            tuple(e.text() for e in c.dcEdits),
+            tuple(e.text() for e in c.dccEdits),
+            o.tfEdit.text(),
+            o.Dcf1Edit.text(),
+            o.DcoreEdit.text(),
+        )
+
+        def _restore() -> None:
+            j.D0Edit.setText(snapshot[0])
+            j.d0Edit.setText(snapshot[1])
+            c.ncapSpinBox.setValue(snapshot[2])
+            c.nestedSpinBox.setValue(snapshot[3])
+            for edit, text in zip(c.dcEdits, snapshot[4], strict=False):
+                edit.setText(text)
+            for edit, text in zip(c.dccEdits, snapshot[5], strict=False):
+                edit.setText(text)
+            o.tfEdit.setText(snapshot[6])
+            o.Dcf1Edit.setText(snapshot[7])
+            o.DcoreEdit.setText(snapshot[8])
+
         j.D0Edit.setText(f"{handoff.D0 * 1e3:.10g}")
         j.d0Edit.setText(f"{handoff.d0 * 1e3:.10g}")
         c.ncapSpinBox.setValue(handoff.n_cap)
@@ -341,6 +373,19 @@ class MainWindow(QMainWindow):
         o.tfEdit.setText(f"{handoff.tf * 1e6:.10g}")
         o.Dcf1Edit.setText(f"{handoff.Dcf1 * 1e6:.10g}")
         o.DcoreEdit.setText(f"{handoff.Dcore * 1e6:.10g}")
+        try:
+            inputs = self.build_inputs()
+            inputs.validate()
+            opt = self.optimization_tab.to_inputs(inputs.nb_nested)
+            opt.validate(inputs.nb_nested)
+            compute_derived_targets(inputs, opt)
+        except (TypeError, ValueError) as exc:
+            _restore()
+            self._refresh_cross_tab_state()
+            self.statusBar().showMessage(
+                f"Push rejected: {exc} Solver tabs restored."
+            )
+            return
         self._refresh_cross_tab_state()
         self.statusBar().showMessage("Scaling pushed to the solver tabs.")
 
