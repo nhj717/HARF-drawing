@@ -916,15 +916,18 @@ class ScalingTab(QWidget):
 
     def _render_stack(self, stack: StackGeometry) -> None:
         inv = 1.0 / self._lscale()
-        parts = (
+        parts = [
             f"S_stack = {stack.S_stack:.6g}",
             f"ID_stack = {stack.ID_stack * inv:.6g}",
             f"OD_stack = {stack.OD_stack * inv:.6g}",
             f"ζ_st = {stack.zeta_st * inv:.6g}",
             f"D_core_st = {stack.D_core_st * inv:.6g}",
-            f"d_st,1 = {stack.d_st[0] * inv:.6g}",
-            f"t_st,1 = {stack.t_st[0] * inv:.6g}",
-        )
+        ]
+        for i, (d, t) in enumerate(
+            zip(stack.d_st, stack.t_st, strict=True), start=1
+        ):
+            parts.append(f"d_st,{i} = {d * inv:.6g}")
+            parts.append(f"t_st,{i} = {t * inv:.6g}")
         self.stackResultLabel.setText("Stack: " + ", ".join(parts))
 
     # -- computation ----------------------------------------------------------

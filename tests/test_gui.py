@@ -1591,6 +1591,32 @@ def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
     win2.close()
 
 
+def test_scaling_stack_render_all_nested_capillaries(qapp) -> None:
+    """Stage-1 stack readout lists d_st/t_st for every enabled nested
+    capillary (1..nb) and omits disabled indices (nb+1..3)."""
+    win = MainWindow()
+    s = win.scaling_tab
+    # Graded stack-ring expansions (defaults 2.0 / 1.9 / 1.8) keep
+    # nested draws feasible for nb = 1, 2 and 3 alike.
+    for nb in (1, 2, 3):
+        s.nestedSpinBox.setValue(nb)
+        s.stackForwardButton.click()
+        stack = s._stack
+        assert stack is not None
+        assert len(stack.d_st) == nb
+        text = s.stackResultLabel.text()
+        assert "Stack error" not in text
+        for i, (d, t) in enumerate(
+            zip(stack.d_st, stack.t_st, strict=True), start=1
+        ):
+            assert f"d_st,{i} = {d * 1e3:.6g}" in text
+            assert f"t_st,{i} = {t * 1e3:.6g}" in text
+        for i in range(nb + 1, 4):
+            assert f"d_st,{i} " not in text
+            assert f"t_st,{i} " not in text
+    win.close()
+
+
 def test_scaling_persistence_round_trip_backcalc(qapp, tmp_path) -> None:
     """Back-calc (µm, nested=2) state round-trips through a config."""
     cfg = tmp_path / "back.json"
