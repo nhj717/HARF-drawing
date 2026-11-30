@@ -2036,6 +2036,52 @@ def test_scaling_right_pane_scroll_and_titles(qapp) -> None:
     win.close()
 
 
+def test_scaling_cross_section_wheel_scrolls_right_pane(qapp) -> None:
+    """Plain wheel over the cane canvas scrolls the right pane.
+
+    Neutral-mode wheel is forwarded to ``rightScroll`` (plot limits and
+    ``_user_zoomed`` untouched); Ctrl+Wheel still zooms the plot without
+    scrolling the pane.
+    """
+    win = MainWindow()
+    win.resize(1280, 800)
+    s = win.scaling_tab
+    win.tabs.setCurrentWidget(s)
+    win.show()
+    qapp.processEvents()
+    bar = s.rightScroll.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(0)
+
+    xlim_before = s.caneCanvas.ax.get_xlim()
+    QApplication.sendEvent(
+        s.caneCanvas.canvas, _wheel_event(s.caneCanvas.canvas)
+    )
+    qapp.processEvents()
+    assert bar.value() > 0
+    assert s.caneCanvas._user_zoomed is False
+    assert s.caneCanvas.ax.get_xlim() == xlim_before
+
+    # Ctrl+Wheel zooms the plot instead of scrolling the pane.
+    bar.setValue(0)
+    canvas = s.caneCanvas.canvas
+    ctrl_wheel = QWheelEvent(
+        QPointF(canvas.width() / 2.0, canvas.height() / 2.0),
+        QPointF(120.0, 120.0),
+        QPoint(0, 0),
+        QPoint(0, -120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.ControlModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(canvas, ctrl_wheel)
+    qapp.processEvents()
+    assert s.caneCanvas._user_zoomed is True
+    assert bar.value() == 0
+    win.close()
+
+
 def _assert_scaled_axes(view, unit: str, r_outer_m: float) -> None:
     """Unit-accurate ticks / labels / symmetric limits on one canvas."""
     ax = view.ax

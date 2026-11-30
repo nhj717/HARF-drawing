@@ -12,6 +12,12 @@ widgets *regardless of focus state*:
   keeps working while the pointer is over an input widget,
 * the original event is always swallowed (filter returns ``True``) so
   the input widget itself never sees it.
+
+The coordinate-mapping / forwarding itself lives in the public
+:func:`forward_wheel_to_scroll_area` helper so any widget that must
+hand plain wheel events to an enclosing scroll area (e.g.
+:class:`~app.widgets.cross_section_canvas.CrossSectionCanvas`) reuses
+the exact same code path with zero duplication.
 """
 
 from __future__ import annotations
@@ -24,26 +30,75 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QSlider,
+    QWidget,
 )
 
-__all__ = ["NoWheelEventFilter", "install_no_wheel_filter"]
+__all__ = [
+    "NoWheelEventFilter",
+    "forward_wheel_to_scroll_area",
+    "install_no_wheel_filter",
+]
 
 # Attribute set on QApplication.instance() holding the live filter (a
 # plain Python reference so PySide6 never garbage-collects it).
 _FILTER_ATTR = "_harf_no_wheel_filter"
 
+# Re-entry guard shared by forward_wheel_to_scroll_area(): a forwarded
+# wheel event delivered to a scroll-area viewport must not be
+# intercepted (nor re-forwarded) while in flight.
+_forwarding = False
+
+
+def forward_wheel_to_scroll_area(
+    watched: QWidget, wheel: QWheelEvent
+) -> bool:
+    """Re-post ``wheel`` to the enclosing scroll area, if any.
+
+    Maps local -> global -> viewport coordinates so the target scroll
+    area behaves exactly as if the user had scrolled over it directly.
+    Returns ``True`` when an ancestor ``QAbstractScrollArea`` exists and
+    the forwarded event was dispatched to its viewport, ``False``
+    otherwise (no ancestor scroll area, or a re-entrant call).
+    """
+    global _forwarding
+    if _forwarding:
+        return False
+    area = None
+    parent = watched.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QAbstractScrollArea):
+            area = parent
+            break
+        parent = parent.parentWidget()
+    if area is None:
+        return False
+    viewport = area.viewport()
+    local = wheel.position()
+    global_pos = watched.mapToGlobal(local.toPoint())
+    view_pos = viewport.mapFromGlobal(global_pos)
+    forwarded = QWheelEvent(
+        QPointF(view_pos),
+        QPointF(global_pos),
+        wheel.pixelDelta(),
+        wheel.angleDelta(),
+        wheel.buttons(),
+        wheel.modifiers(),
+        wheel.phase(),
+        wheel.inverted(),
+    )
+    _forwarding = True
+    try:
+        QCoreApplication.sendEvent(viewport, forwarded)
+    finally:
+        _forwarding = False
+    return True
+
 
 class NoWheelEventFilter(QObject):
     """Swallow wheel events aimed at value-changing input widgets."""
 
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        # Re-entry guard: a forwarded wheel event delivered to a scroll
-        # area viewport must not be intercepted (nor re-forwarded).
-        self._forwarding = False
-
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if self._forwarding or event.type() != QEvent.Type.Wheel:
+        if _forwarding or event.type() != QEvent.Type.Wheel:
             return False
         if not isinstance(event, QWheelEvent):
             return False
@@ -51,45 +106,10 @@ class NoWheelEventFilter(QObject):
             watched, (QAbstractSpinBox, QComboBox, QSlider)
         ):
             return False
-        self._forward_to_scroll_area(watched, event)
+        forward_wheel_to_scroll_area(watched, event)
+        # Always swallow: a value-changing control must never react to
+        # the wheel, even when no ancestor scroll area exists.
         return True
-
-    def _forward_to_scroll_area(
-        self, watched: QObject, event: QEvent
-    ) -> None:
-        """Re-post the wheel event to the enclosing scroll area, if any."""
-        wheel = event  # QEvent typed as QWheelEvent at this point
-        area = None
-        parent = watched.parentWidget()
-        while parent is not None:
-            if isinstance(parent, QAbstractScrollArea):
-                area = parent
-                break
-            parent = parent.parentWidget()
-        if area is None:
-            return
-        viewport = area.viewport()
-        # Map local -> global -> viewport coordinates so the target
-        # scroll area behaves exactly as if the user had scrolled over
-        # it directly.
-        local = wheel.position()
-        global_pos = watched.mapToGlobal(local.toPoint())
-        view_pos = viewport.mapFromGlobal(global_pos)
-        forwarded = QWheelEvent(
-            QPointF(view_pos),
-            QPointF(global_pos),
-            wheel.pixelDelta(),
-            wheel.angleDelta(),
-            wheel.buttons(),
-            wheel.modifiers(),
-            wheel.phase(),
-            wheel.inverted(),
-        )
-        self._forwarding = True
-        try:
-            QCoreApplication.sendEvent(viewport, forwarded)
-        finally:
-            self._forwarding = False
 
 
 def install_no_wheel_filter(

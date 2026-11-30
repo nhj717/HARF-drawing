@@ -36,7 +36,8 @@ from matplotlib.backends.backend_qtagg import (
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Wedge
 from matplotlib.ticker import MaxNLocator
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -56,6 +57,7 @@ from app.theme import (
     TEXT_MUTED,
     mono_font_family,
 )
+from app.widgets.no_wheel import forward_wheel_to_scroll_area
 from src.models import SimulationResult
 
 __all__ = ["CrossSectionCanvas", "compute_capillary_centers"]
@@ -242,6 +244,9 @@ class CrossSectionCanvas(QWidget):
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("scroll_event", self._on_scroll)
         self.canvas.mpl_connect("button_press_event", self._on_button_press)
+        # Plain wheel in neutral mode must reach the enclosing
+        # QScrollArea instead of being swallowed by the canvas.
+        self.canvas.installEventFilter(self)
         self._draw_empty()
 
     def _apply_limits(
@@ -410,6 +415,32 @@ class CrossSectionCanvas(QWidget):
     def _on_button_press(self, event) -> None:
         if getattr(event, "dblclick", False):
             self.reset_view()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        """Hand plain wheel events to the enclosing scroll area.
+
+        Neutral mode (no Ctrl/Cmd modifier, pan and box-zoom both off)
+        forwards the wheel to the ancestor ``QScrollArea`` and bypasses
+        ``FigureCanvasQT.wheelEvent``; Ctrl+Wheel and wheel while pan /
+        box-zoom is active keep driving ``_on_scroll`` via Matplotlib.
+        """
+        if obj is self.canvas and event.type() == QEvent.Type.Wheel:
+            if isinstance(event, QWheelEvent):
+                ctrl = bool(
+                    event.modifiers()
+                    & (
+                        Qt.KeyboardModifier.ControlModifier
+                        | Qt.KeyboardModifier.MetaModifier
+                    )
+                )
+                nav_active = (
+                    self.panBtn.isChecked() or self.zoomBtn.isChecked()
+                )
+                if not ctrl and not nav_active:
+                    if forward_wheel_to_scroll_area(self.canvas, event):
+                        event.accept()
+                        return True  # bypass FigureCanvasQT.wheelEvent
+        return super().eventFilter(obj, event)
 
     def _on_motion(self, event) -> None:
         """Live cursor coordinate readout in the active display unit."""
