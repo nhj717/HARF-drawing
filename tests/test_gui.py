@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -2359,6 +2360,70 @@ def test_cross_section_canvas_zoom_controls(qapp) -> None:
     assert ry[0] == pytest.approx(-expected, rel=1e-9)
     assert not view._user_zoomed
     win.close()
+
+
+def test_scaling_cross_section_hover_does_not_resize_canvases(
+    qapp,
+) -> None:
+    """Hover coordinate readout changes never resize the canvases.
+
+    The ``coordLabel`` is horizontally ignored / vertically fixed with
+    no word wrap, so its (monospaced, fixed-decimal) text changes
+    cannot push the nav row height or the Matplotlib canvas geometry
+    at the canonical 1280x800 window size.
+    """
+    win = MainWindow()
+    win.resize(1280, 800)
+    win.show()
+    qapp.processEvents()
+    try:
+        s = win.scaling_tab
+        for view in (s.caneCanvas, s.fiberCanvas):
+            policy = view.coordLabel.sizePolicy()
+            assert (
+                policy.horizontalPolicy() == QSizePolicy.Policy.Ignored
+            )
+            assert policy.verticalPolicy() == QSizePolicy.Policy.Fixed
+            assert not view.coordLabel.wordWrap()
+            assert (
+                view.nav_row.sizePolicy().verticalPolicy()
+                == QSizePolicy.Policy.Fixed
+            )
+
+        def _sizes():
+            return (
+                s.caneCanvas.size(), s.caneCanvas.canvas.size(),
+                s.fiberCanvas.size(), s.fiberCanvas.canvas.size(),
+                s.caneCanvas.nav_row.height(),
+                s.fiberCanvas.nav_row.height(),
+            )
+
+        baseline = _sizes()
+        samples = [
+            (1.25, -0.5),
+            (1e-7, -1e-7),
+            (-12345.6789, 9876.5432),
+            (None, None),
+        ]
+        near_zero_text = ""
+        for x, y in samples:
+            for view in (s.caneCanvas, s.fiberCanvas):
+                view._on_motion(
+                    SimpleNamespace(inaxes=view.ax, xdata=x, ydata=y)
+                )
+            qapp.processEvents()
+            assert _sizes() == baseline
+            if (x, y) == (1e-7, -1e-7):
+                near_zero_text = s.caneCanvas.coordLabel.text()
+        # Near-zero values format without scientific notation or a
+        # "-0.000" flicker, and (None, None) resets the readout.
+        assert "e-" not in near_zero_text
+        assert "-0.000" not in near_zero_text
+        assert near_zero_text.startswith("x=")
+        assert s.caneCanvas.coordLabel.text() == "x = --, y = --"
+        assert s.fiberCanvas.coordLabel.text() == "x = --, y = --"
+    finally:
+        win.close()
 
 
 def test_asset_paths_absolute_from_any_cwd(

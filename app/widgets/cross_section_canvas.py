@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -69,7 +70,7 @@ _MUTED_GREY = "#94a3b8"
 _NAV_QSS = (
     "QPushButton { color: #b9caca; background: #1c1f2a; "
     "border: 1px solid #3a494a; border-radius: 3px; "
-    "padding: 2px 10px; font-size: 11px; } "
+    "padding: 2px 7px; font-size: 11px; } "
     "QPushButton:hover { border-color: #00f5ff; } "
     "QPushButton:checked { color: #00f5ff; border-color: #00f5ff; "
     "background: #003739; font-weight: 600; } "
@@ -194,11 +195,23 @@ class CrossSectionCanvas(QWidget):
         self.zoomOutBtn.setToolTip("Zoom out around the view centre")
         self.resetBtn.setToolTip("Restore the default view (or double-click)")
         self.coordLabel = QLabel("x = --, y = --")
+        # Fixed-height, horizontally-ignored readout: hover text
+        # changes can never push the nav row or resize the canvas.
+        self.coordLabel.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.coordLabel.setWordWrap(False)
+        self.coordLabel.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         self.coordLabel.setStyleSheet(
             f"color: {TEXT_MUTED}; "
-            f"font-family: '{mono_font_family()}';"
+            f"font-family: '{mono_font_family()}'; font-size: 11px;"
         )
         self.nav_row = QWidget()
+        self.nav_row.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self.nav_row.setStyleSheet(_NAV_QSS)
         nav_row = QHBoxLayout(self.nav_row)
         nav_row.setContentsMargins(0, 0, 0, 0)
@@ -400,11 +413,27 @@ class CrossSectionCanvas(QWidget):
 
     def _on_motion(self, event) -> None:
         """Live cursor coordinate readout in the active display unit."""
-        if event.inaxes is not self.ax or event.xdata is None:
+        x, y = event.xdata, event.ydata
+        if (
+            event.inaxes is not self.ax
+            or x is None
+            or y is None
+            or not (math.isfinite(x) and math.isfinite(y))
+        ):
+            self.coordLabel.setText("x = --, y = --")
             return
+        # Fixed decimals per unit (never ``.4g`` scientific notation or
+        # variable-width jumps) with a fixed sign slot so the
+        # monospaced readout has a constant width per magnitude.
+        decimals = 2 if self._active_unit == "µm" else 3
+        half = 0.5 * 10.0 ** (-decimals)
+        if abs(x) < half:
+            x = 0.0  # values that round to zero never show "-0.000"
+        if abs(y) < half:
+            y = 0.0
         suffix = f" {self._active_unit}" if self._active_unit else ""
         self.coordLabel.setText(
-            f"x = {event.xdata:.4g}{suffix}, y = {event.ydata:.4g}{suffix}"
+            f"x={x: .{decimals}f}, y={y: .{decimals}f}{suffix}"
         )
 
     def set_static_geometry(
