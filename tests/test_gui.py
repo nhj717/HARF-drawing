@@ -24,6 +24,7 @@ from PySide6.QtCore import QLocale, QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QDoubleSpinBox,
@@ -2365,4 +2366,204 @@ def test_asset_paths_absolute_from_any_cwd(
     # The full window (icons included) builds fine from tmp_path.
     win = MainWindow(config_path=tmp_path / "cfg.json")
     assert not win.windowIcon().isNull()
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# A8.5: cane & stack parameter table (right pane, below the schematics)
+# ---------------------------------------------------------------------------
+
+
+def _cs_labels(s: ScalingTab) -> list[str]:
+    """Row labels of the Cane & Stack parameter table."""
+    table = s.caneStackTable
+    return [table.item(r, 0).text() for r in range(table.rowCount())]
+
+
+def test_scaling_cane_stack_table_layout_and_headers(qapp) -> None:
+    """The comparison table sits in the right scroll pane, directly
+    below the two schematics, with the three expected columns."""
+    win = MainWindow()
+    s = win.scaling_tab
+    layout = s.rightScroll.widget().layout()
+    assert isinstance(layout, QVBoxLayout)
+    # Index 0 = flags box, 1 = stage table box, 2 = canvas row, 3 = ours.
+    canvases = layout.itemAt(2).layout()
+    assert canvases is not None
+    assert canvases.indexOf(s.caneCanvas) == 0
+    assert canvases.indexOf(s.fiberCanvas) == 1
+    assert layout.indexOf(s.caneStackBox) == 3
+    headers = [
+        s.caneStackTable.horizontalHeaderItem(c).text()
+        for c in range(s.caneStackTable.columnCount())
+    ]
+    assert headers == ["Parameter", "Stack (Stage 0)", "Cane (Stage E)"]
+    # Read-only and never collapsed inside the scroll pane.
+    assert (
+        s.caneStackTable.editTriggers()
+        == QAbstractItemView.EditTrigger.NoEditTriggers
+    )
+    assert s.caneStackTable.minimumHeight() > 0
+    assert s.caneStackTable.verticalHeader().isHidden()
+    win.close()
+
+
+def test_scaling_cane_stack_table_forward_populates(qapp) -> None:
+    """'Cane -> Stack' fills every Stack / Cane column and the meta
+    line (direction + S_stack / S_ie,st / S_ce,st)."""
+    win = MainWindow()
+    s = win.scaling_tab
+    assert s.caneStackTable.item(0, 1).text() == "--"
+    s.stackForwardButton.click()
+    stack, cane = s._stack, s._stack_cane
+    assert stack is not None and cane is not None
+    table = s.caneStackTable
+    labels = _cs_labels(s)
+    # 6 envelope rows + 4 per nested ring (default nb = 1).
+    assert table.rowCount() == 10
+    for prefix in (
+        "OD (", "ID / Inner env. (", "Outer ID/OD", "Outer wall (",
+        "ζ bundle env. (", "D_core (",
+        "d_1 bore ID (", "t_1 wall (", "Δ_1 cap. OD (", "Cap. 1 ID/OD",
+    ):
+        assert any(lab.startswith(prefix) for lab in labels), prefix
+    meta = s.caneStackMetaLabel.text()
+    assert "Cane → Stack" in meta
+    assert "S_stack" in meta
+    assert "S_ie,st" in meta
+    assert "S_ce,st" in meta
+    # Values match the stored stack / cane snapshots (SI -> mm).
+    r_od = next(r for r, lab in enumerate(labels) if lab.startswith("OD ("))
+    assert float(table.item(r_od, 1).text()) == pytest.approx(
+        stack.OD_stack * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_od, 2).text()) == pytest.approx(
+        cane.OD_c * 1e3, rel=1e-4
+    )
+    r_wall = next(
+        r for r, lab in enumerate(labels) if lab.startswith("Outer wall")
+    )
+    assert float(table.item(r_wall, 1).text()) == pytest.approx(
+        0.5 * (stack.OD_stack - stack.ID_stack) * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_wall, 2).text()) == pytest.approx(
+        0.5 * (cane.OD_c - cane.zeta_c) * 1e3, rel=1e-4
+    )
+    r_zeta = next(
+        r for r, lab in enumerate(labels) if lab.startswith("ζ bundle env.")
+    )
+    assert float(table.item(r_zeta, 1).text()) == pytest.approx(
+        stack.zeta_st * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_zeta, 2).text()) == pytest.approx(
+        cane.zeta_c * 1e3, rel=1e-4
+    )
+    r_d = next(
+        r for r, lab in enumerate(labels) if lab.startswith("d_1 bore")
+    )
+    assert float(table.item(r_d, 1).text()) == pytest.approx(
+        stack.d_st[0] * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_d, 2).text()) == pytest.approx(
+        cane.d_c[0] * 1e3, rel=1e-4
+    )
+    win.close()
+
+
+def test_scaling_cane_stack_table_inverse_matches(qapp) -> None:
+    """'Stack -> Cane' refreshes the cane edits + stage table and the
+    comparison table with matching Outer / Capillary ID/OD ratios."""
+    win = MainWindow()
+    s = win.scaling_tab
+    s.stackForwardButton.click()
+    stack = s._stack
+    assert stack is not None
+    s.stackInverseButton.click()
+    cane = s._stack_cane
+    assert cane is not None
+    assert "Stack → Cane" in s.caneStackMetaLabel.text()
+    # The cane edits and the stage table carry the inverted cane.
+    assert read_double(s.odcEdit) == pytest.approx(cane.OD_c * 1e3, rel=1e-4)
+    od_row = next(
+        i for i, (_l, attr) in enumerate(ScalingTab.STAGE_ROWS)
+        if attr == "OD_cane"
+    )
+    assert float(s.stageTable.item(od_row, 1).text()) == pytest.approx(
+        cane.OD_c * 1e3, rel=1e-4
+    )
+    table = s.caneStackTable
+    labels = _cs_labels(s)
+    r_ratio = labels.index("Outer ID/OD")
+    assert float(table.item(r_ratio, 1).text()) == pytest.approx(
+        stack.ID_stack / stack.OD_stack, rel=1e-4
+    )
+    assert float(table.item(r_ratio, 2).text()) == pytest.approx(
+        cane.zeta_c / cane.OD_c, rel=1e-4
+    )
+    r_cap = next(
+        r for r, lab in enumerate(labels) if lab.startswith("Cap. 1 ID/OD")
+    )
+    assert float(table.item(r_cap, 1).text()) == pytest.approx(
+        stack.d_st[0] / stack.Delta_st[0], rel=1e-4
+    )
+    assert float(table.item(r_cap, 2).text()) == pytest.approx(
+        cane.d_c[0] / cane.Delta_c[0], rel=1e-4
+    )
+    win.close()
+
+
+def test_scaling_cane_stack_table_unit_rescale(qapp) -> None:
+    """mm <-> µm rescales the length rows by 1000x while the Outer and
+    Capillary ID/OD ratios stay invariant."""
+    win = MainWindow()
+    s = win.scaling_tab
+    s.stackForwardButton.click()
+    table = s.caneStackTable
+    labels = _cs_labels(s)
+    r_od = next(r for r, lab in enumerate(labels) if lab.startswith("OD ("))
+    r_wall = next(
+        r for r, lab in enumerate(labels) if lab.startswith("Outer wall")
+    )
+    r_ratio = labels.index("Outer ID/OD")
+    r_cap = next(
+        r for r, lab in enumerate(labels) if lab.startswith("Cap. 1 ID/OD")
+    )
+    od_mm = float(table.item(r_od, 1).text())
+    wall_mm = float(table.item(r_wall, 2).text())
+    ratio = float(table.item(r_ratio, 1).text())
+    cap = float(table.item(r_cap, 1).text())
+    s.unitCombo.setCurrentText("µm")
+    assert table.item(r_od, 0).text().endswith("(µm)")
+    assert table.item(r_wall, 0).text().endswith("(µm)")
+    assert float(table.item(r_od, 1).text()) == pytest.approx(
+        od_mm * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_wall, 2).text()) == pytest.approx(
+        wall_mm * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_ratio, 1).text()) == pytest.approx(
+        ratio, rel=1e-4
+    )
+    assert float(table.item(r_cap, 1).text()) == pytest.approx(
+        cap, rel=1e-4
+    )
+    win.close()
+
+
+def test_scaling_cane_stack_table_nested_reset(qapp) -> None:
+    """A ring-count change drops the stale stack snapshot and re-shows
+    the '--' placeholder rows and the populate hint."""
+    win = MainWindow()
+    s = win.scaling_tab
+    s.stackForwardButton.click()
+    assert s._stack is not None
+    assert s.caneStackTable.item(0, 1).text() != "--"
+    s.nestedSpinBox.setValue(2)
+    assert s._stack is None
+    assert s._stack_direction is None
+    assert s._stack_cane is None
+    assert s.caneStackTable.item(0, 1).text() == "--"
+    assert "populate" in s.caneStackMetaLabel.text()
+    # Two rings now: 6 + 4 * 2 placeholder rows.
+    assert s.caneStackTable.rowCount() == 14
     win.close()

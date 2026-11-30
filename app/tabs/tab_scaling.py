@@ -180,6 +180,22 @@ def _slider_edit_row(slider: QSlider, edit: QLineEdit) -> QWidget:
     return row
 
 
+def _cs_number(value: float) -> str:
+    """Format one cane & stack table cell (``--`` when not finite)."""
+    return f"{value:.6g}" if math.isfinite(value) else "--"
+
+
+def _cs_ratio(numerator: float, denominator: float) -> str:
+    """Format a dimensionless ID/OD ratio (``--`` unless well defined)."""
+    if (
+        math.isfinite(numerator)
+        and math.isfinite(denominator)
+        and denominator > 0.0
+    ):
+        return f"{numerator / denominator:.6g}"
+    return "--"
+
+
 class _FlagBadge(QLabel):
     """Compact OK / FAIL / ``--`` chip for one feasibility flag."""
 
@@ -238,6 +254,10 @@ class ScalingTab(QWidget):
         self._restoring = True
         self._result: ScalingResult | None = None
         self._stack: StackGeometry | None = None
+        # Direction + cane snapshot backing the Cane & Stack parameter
+        # table ("Cane → Stack" / "Stack → Cane" after a stack run).
+        self._stack_direction: str | None = None
+        self._stack_cane: CaneGeometry | None = None
 
         # -- selectors -----------------------------------------------------
         self.presetCombo = QComboBox()
@@ -437,6 +457,26 @@ class ScalingTab(QWidget):
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
             )
 
+        # -- cane & stack parameter table ---------------------------------------
+        self.caneStackBox = QGroupBox("Cane & Stack parameter table")
+        cane_stack_layout = QVBoxLayout(self.caneStackBox)
+        self.caneStackMetaLabel = QLabel(
+            "Click 'Cane -> Stack' or 'Stack -> Cane' to populate."
+        )
+        self.caneStackMetaLabel.setWordWrap(True)
+        self.caneStackTable = QTableWidget(0, 3)
+        self.caneStackTable.setHorizontalHeaderLabels(
+            ("Parameter", "Stack (Stage 0)", "Cane (Stage E)")
+        )
+        self.caneStackTable.verticalHeader().setVisible(False)
+        self.caneStackTable.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.caneStackTable.horizontalHeader().setStretchLastSection(True)
+        self.caneStackTable.setColumnWidth(0, 190)
+        cane_stack_layout.addWidget(self.caneStackMetaLabel)
+        cane_stack_layout.addWidget(self.caneStackTable)
+
         # -- layout --------------------------------------------------------------
         selector_rows = [
             ("Preset", self.presetCombo),
@@ -529,9 +569,14 @@ class ScalingTab(QWidget):
         canvases.addWidget(self.caneCanvas, stretch=1)
         canvases.addWidget(self.fiberCanvas, stretch=1)
         right_layout.addLayout(canvases, stretch=1)
+        # Comparison table directly below the two schematics.
+        right_layout.addWidget(self.caneStackBox)
+        # Kept as an attribute so tests can assert the right-pane order.
+        self.right_layout = right_layout
         # The whole right pane (flags + stage table + diagrams) scrolls
         # so the enlarged canvases never squeeze the stage table.
         self.rightScroll = wrap_scroll(right)
+        self._render_cane_stack_table()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(wrap_scroll(left))
@@ -792,6 +837,8 @@ class ScalingTab(QWidget):
             self._scale_edit(edit, factor)
         self._refresh_titles()
         self._refresh_stack_label()
+        # Length rows follow the new unit; ID/OD ratios stay invariant.
+        self._render_cane_stack_table()
         self._recompute()
 
     def _on_mode(self, mode: str) -> None:
@@ -827,6 +874,14 @@ class ScalingTab(QWidget):
 
     def _on_nested(self, nb: int) -> None:
         self._apply_gating(nb)
+        if self._stack is not None and len(self._stack.d_st) != nb:
+            # A ring-count change invalidates the stored stack snapshot
+            # (and its cane counterpart): drop both and re-placeholder.
+            self._stack = None
+            self._stack_direction = None
+            self._stack_cane = None
+            self.stackResultLabel.setText("Stack: not computed yet.")
+        self._render_cane_stack_table()
         self._recompute()
 
     def _on_preset(self, index: int) -> None:
@@ -896,7 +951,10 @@ class ScalingTab(QWidget):
             self.stackResultLabel.setText(f"Stack error: {exc}")
             return
         self._stack = stack
+        self._stack_direction = "Cane → Stack"
+        self._stack_cane = self._read_cane()
         self._render_stack(stack)
+        self._render_cane_stack_table()
         self.state_changed.emit()
 
     def _on_stack_inverse(self) -> None:
@@ -911,8 +969,11 @@ class ScalingTab(QWidget):
             self.stackResultLabel.setText(f"Stack error: {exc}")
             return
         self._fill_cane(cane)
+        self._stack_direction = "Stack → Cane"
+        self._stack_cane = cane
         self._apply_gating(len(cane.d_c))
         self._recompute()
+        self._render_cane_stack_table()
 
     def _render_stack(self, stack: StackGeometry) -> None:
         inv = 1.0 / self._lscale()
@@ -929,6 +990,107 @@ class ScalingTab(QWidget):
             parts.append(f"d_st,{i} = {d * inv:.6g}")
             parts.append(f"t_st,{i} = {t * inv:.6g}")
         self.stackResultLabel.setText("Stack: " + ", ".join(parts))
+
+    def _render_cane_stack_table(self) -> None:
+        """Rebuild the Stack (Stage 0) vs Cane (Stage E) parameter table.
+
+        Length rows follow the global unit toggle (mm / µm) while the
+        dimensionless ``Outer ID/OD`` and per-ring ``Cap. i ID/OD``
+        ratios stay invariant; unpopulated cells read ``--``.
+        """
+        stack = self._stack
+        cane = self._stack_cane
+        nb = self.nestedSpinBox.value()
+        inv = 1.0 / self._lscale()
+        unit = self._unit_name()
+        populated = stack is not None and cane is not None
+        n_ring = (
+            min(nb, len(stack.d_st), len(cane.d_c)) if populated else nb
+        )
+        labels: list[str] = [
+            f"OD ({unit})",
+            f"ID / Inner env. ({unit})",
+            "Outer ID/OD",
+            f"Outer wall ({unit})",
+            f"ζ bundle env. ({unit})",
+            f"D_core ({unit})",
+        ]
+        for i in range(n_ring):
+            labels.extend((
+                f"d_{i + 1} bore ID ({unit})",
+                f"t_{i + 1} wall ({unit})",
+                f"Δ_{i + 1} cap. OD ({unit})",
+                f"Cap. {i + 1} ID/OD (d_{i + 1}/Δ_{i + 1})",
+            ))
+        stack_vals: list[str] = []
+        cane_vals: list[str] = []
+        if populated:
+            stack_vals.extend((
+                _cs_number(stack.OD_stack * inv),
+                _cs_number(stack.ID_stack * inv),
+                _cs_ratio(stack.ID_stack, stack.OD_stack),
+                _cs_number(0.5 * (stack.OD_stack - stack.ID_stack) * inv),
+                _cs_number(stack.zeta_st * inv),
+                _cs_number(stack.D_core_st * inv),
+            ))
+            cane_vals.extend((
+                _cs_number(cane.OD_c * inv),
+                _cs_number(cane.zeta_c * inv),
+                _cs_ratio(cane.zeta_c, cane.OD_c),
+                _cs_number(0.5 * (cane.OD_c - cane.zeta_c) * inv),
+                _cs_number(cane.zeta_c * inv),
+                _cs_number(cane.D_core_c * inv),
+            ))
+            for i in range(n_ring):
+                d_st, t_st = stack.d_st[i], stack.t_st[i]
+                d_c, t_c = cane.d_c[i], cane.t_c[i]
+                D_st, D_c = d_st + 2.0 * t_st, d_c + 2.0 * t_c
+                stack_vals.extend((
+                    _cs_number(d_st * inv),
+                    _cs_number(t_st * inv),
+                    _cs_number(D_st * inv),
+                    _cs_ratio(d_st, D_st),
+                ))
+                cane_vals.extend((
+                    _cs_number(d_c * inv),
+                    _cs_number(t_c * inv),
+                    _cs_number(D_c * inv),
+                    _cs_ratio(d_c, D_c),
+                ))
+        else:
+            stack_vals = ["--"] * len(labels)
+            cane_vals = list(stack_vals)
+        table = self.caneStackTable
+        table.setRowCount(len(labels))
+        for r, label in enumerate(labels):
+            for c, text in enumerate((label, stack_vals[r], cane_vals[r])):
+                item = table.item(r, c)
+                if item is None:
+                    table.setItem(r, c, QTableWidgetItem(text))
+                else:
+                    item.setText(text)
+        if populated and self._stack_direction is not None:
+            sce = ", ".join(
+                f"{v:.4g}" for v in stack.S_ce_st[:n_ring]
+            ) or "--"
+            self.caneStackMetaLabel.setText(
+                f"Direction: {self._stack_direction}  |  "
+                f"S_stack = {stack.S_stack:.4g}  |  "
+                f"S_ie,st = {stack.S_ie_st:.4g}  |  "
+                f"S_ce,st = {sce}"
+            )
+        else:
+            self.caneStackMetaLabel.setText(
+                "Click 'Cane -> Stack' or 'Stack -> Cane' to populate."
+            )
+        # Reserve the header + every row so the table never collapses
+        # into a squished box inside the scrollable right pane.
+        min_h = (
+            table.horizontalHeader().sizeHint().height()
+            + table.verticalHeader().defaultSectionSize() * len(labels)
+            + 4
+        )
+        table.setMinimumHeight(int(min_h))
 
     # -- computation ----------------------------------------------------------
     def _recompute(self) -> None:
@@ -1352,13 +1514,21 @@ class ScalingTab(QWidget):
         """Rebuild the read-only Stage-1 stack readout after a restore."""
         if not state.get("stack_computed") or self._result is None:
             self._stack = None
+            self._stack_direction = None
+            self._stack_cane = None
             self.stackResultLabel.setText("Stack: not computed yet.")
+            self._render_cane_stack_table()
             return
         # Corrupt or infeasible stack parameters must never raise while
         # a config is loading: fall back to the placeholder instead.
         try:
             self._stack = self._compute_stack()
             self._render_stack(self._stack)
+            self._stack_direction = "Cane → Stack"
+            self._stack_cane = self._read_cane()
         except (ScalingError, TypeError, ValueError):
             self._stack = None
+            self._stack_direction = None
+            self._stack_cane = None
             self.stackResultLabel.setText("Stack: not computed yet.")
+        self._render_cane_stack_table()
