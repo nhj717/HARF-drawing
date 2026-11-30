@@ -393,8 +393,6 @@ class ScalingTab(QWidget):
         ]
         self.stackForwardButton = QPushButton("Cane -> Stack")
         self.stackInverseButton = QPushButton("Stack -> Cane")
-        self.stackResultLabel = QLabel("Stack: not computed yet.")
-        self.stackResultLabel.setWordWrap(True)
 
         # -- bridge / status -------------------------------------------------
         self.pullButton = QPushButton("Pull from solver tabs")
@@ -537,7 +535,6 @@ class ScalingTab(QWidget):
         stack_buttons.addWidget(self.stackForwardButton)
         stack_buttons.addWidget(self.stackInverseButton)
         stack_grid.addLayout(stack_buttons, 6, 0, 1, 2)
-        stack_grid.addWidget(self.stackResultLabel, 7, 0, 1, 2)
         stack_grid.setColumnStretch(1, 1)
 
         bridge_box = QGroupBox("Solver bridge")
@@ -880,7 +877,6 @@ class ScalingTab(QWidget):
             self._stack = None
             self._stack_direction = None
             self._stack_cane = None
-            self.stackResultLabel.setText("Stack: not computed yet.")
         self._render_cane_stack_table()
         self._recompute()
 
@@ -948,25 +944,22 @@ class ScalingTab(QWidget):
         try:
             stack = self._compute_stack()
         except ScalingError as exc:
-            self.stackResultLabel.setText(f"Stack error: {exc}")
+            self._show_error(exc)
             return
         self._stack = stack
         self._stack_direction = "Cane → Stack"
         self._stack_cane = self._read_cane()
-        self._render_stack(stack)
         self._render_cane_stack_table()
         self.state_changed.emit()
 
     def _on_stack_inverse(self) -> None:
         if self._stack is None:
-            self.stackResultLabel.setText(
-                "Run 'Cane -> Stack' before inverting."
-            )
+            self._set_status("Run 'Cane -> Stack' before inverting.", False)
             return
         try:
             cane = stack_to_cane(self._stack)
         except ScalingError as exc:
-            self.stackResultLabel.setText(f"Stack error: {exc}")
+            self._show_error(exc)
             return
         self._fill_cane(cane)
         self._stack_direction = "Stack → Cane"
@@ -974,22 +967,6 @@ class ScalingTab(QWidget):
         self._apply_gating(len(cane.d_c))
         self._recompute()
         self._render_cane_stack_table()
-
-    def _render_stack(self, stack: StackGeometry) -> None:
-        inv = 1.0 / self._lscale()
-        parts = [
-            f"S_stack = {stack.S_stack:.6g}",
-            f"ID_stack = {stack.ID_stack * inv:.6g}",
-            f"OD_stack = {stack.OD_stack * inv:.6g}",
-            f"ζ_st = {stack.zeta_st * inv:.6g}",
-            f"D_core_st = {stack.D_core_st * inv:.6g}",
-        ]
-        for i, (d, t) in enumerate(
-            zip(stack.d_st, stack.t_st, strict=True), start=1
-        ):
-            parts.append(f"d_st,{i} = {d * inv:.6g}")
-            parts.append(f"t_st,{i} = {t * inv:.6g}")
-        self.stackResultLabel.setText("Stack: " + ", ".join(parts))
 
     def _render_cane_stack_table(self) -> None:
         """Rebuild the Stack (Stage 0) vs Cane (Stage E) parameter table.
@@ -1516,19 +1493,16 @@ class ScalingTab(QWidget):
             self._stack = None
             self._stack_direction = None
             self._stack_cane = None
-            self.stackResultLabel.setText("Stack: not computed yet.")
             self._render_cane_stack_table()
             return
         # Corrupt or infeasible stack parameters must never raise while
         # a config is loading: fall back to the placeholder instead.
         try:
             self._stack = self._compute_stack()
-            self._render_stack(self._stack)
             self._stack_direction = "Cane → Stack"
             self._stack_cane = self._read_cane()
         except (ScalingError, TypeError, ValueError):
             self._stack = None
             self._stack_direction = None
             self._stack_cane = None
-            self.stackResultLabel.setText("Stack: not computed yet.")
         self._render_cane_stack_table()

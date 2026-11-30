@@ -1558,7 +1558,8 @@ def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
     s.scestEdits[0].setText("1.9")
     s.stackForwardButton.click()
     assert s._stack is not None
-    assert "not computed" not in s.stackResultLabel.text()
+    assert not hasattr(s, "stackResultLabel")
+    assert "Direction: Cane → Stack" in s.caneStackMetaLabel.text()
     before = s.collect_state()
     win.close()
 
@@ -1582,7 +1583,7 @@ def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
     assert read_double(t.odcEdit) != pytest.approx(preset.cane.OD_c * 1e3)
     # Stage-1 stack readout recomputed (non-placeholder).
     assert t._stack is not None
-    assert "not computed" not in t.stackResultLabel.text()
+    assert "Direction: Cane → Stack" in t.caneStackMetaLabel.text()
     # Forward left-pane order: cane -> jacket -> factors -> fiber.
     order = [
         t.left_layout.indexOf(b)
@@ -1605,16 +1606,22 @@ def test_scaling_stack_render_all_nested_capillaries(qapp) -> None:
         stack = s._stack
         assert stack is not None
         assert len(stack.d_st) == nb
-        text = s.stackResultLabel.text()
-        assert "Stack error" not in text
+        assert "Scaling error" not in s.statusLabel.text()
+        table = s.caneStackTable
+        # 6 shared rows + 4 rows per enabled nested ring.
+        assert table.rowCount() == 6 + 4 * nb
         for i, (d, t) in enumerate(
             zip(stack.d_st, stack.t_st, strict=True), start=1
         ):
-            assert f"d_st,{i} = {d * 1e3:.6g}" in text
-            assert f"t_st,{i} = {t * 1e3:.6g}" in text
+            d_cell = table.item(6 + 4 * (i - 1), 1).text()
+            t_cell = table.item(6 + 4 * (i - 1) + 1, 1).text()
+            assert d_cell == f"{d * 1e3:.6g}"
+            assert t_cell == f"{t * 1e3:.6g}"
+        # Rows for disabled rings (nb+1..3) are absent entirely.
+        labels = [table.item(r, 0).text() for r in range(table.rowCount())]
         for i in range(nb + 1, 4):
-            assert f"d_st,{i} " not in text
-            assert f"t_st,{i} " not in text
+            assert not any(f"d_{i} " in lab for lab in labels)
+            assert not any(f"t_{i} " in lab for lab in labels)
     win.close()
 
 
@@ -1663,7 +1670,7 @@ def test_scaling_persistence_round_trip_backcalc(qapp, tmp_path) -> None:
     )
     # Stage-1 stack readout restored, not the placeholder.
     assert t._stack is not None
-    assert "not computed" not in t.stackResultLabel.text()
+    assert "Direction: Cane → Stack" in t.caneStackMetaLabel.text()
     win2.close()
 
 
@@ -1730,7 +1737,10 @@ def test_scaling_legacy_config_without_preset_keys(qapp, tmp_path) -> None:
     assert t.sieEdit.text() == "1.71"
     assert t.presetCombo.currentIndex() == 0
     assert t._stack is None
-    assert "not computed" in t.stackResultLabel.text()
+    assert not hasattr(t, "stackResultLabel")
+    # Unpopulated table: placeholder meta label and "--" cells.
+    assert "populate" in t.caneStackMetaLabel.text()
+    assert t.caneStackTable.item(0, 1).text() == "--"
     win2.close()
 
 
