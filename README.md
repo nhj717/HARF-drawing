@@ -32,16 +32,18 @@ steps below in order.
 #### Step 0 — Download & Run (Windows & macOS — No Python / `uv` required)
 
 Prebuilt desktop builds are published on the
-[**Releases**](https://github.com/nhj717/HARF-drawing/releases) page — download
-one and run it, nothing else to install:
+[**latest Releases**](https://github.com/nhj717/HARF-drawing/releases/latest)
+page — download one and run it, nothing else to install (artifact names below
+use version `0.1.0` as an example; replace `0.1.0` with the current version
+on future releases):
 
-- **Windows** — `HARF-Drawing-Setup-<version>-win64.exe`: one-click installer
+- **Windows** — `HARF-Drawing-Setup-0.1.0-win64.exe`: one-click installer
   (Start Menu shortcut + optional desktop icon, per-user install, no admin
   rights needed).
-- **Windows (portable)** — `HARF-Drawing-<version>-windows-portable.zip`:
+- **Windows (portable)** — `HARF-Drawing-0.1.0-windows-portable.zip`:
   unzip anywhere and run `HARF-Drawing.exe`; nothing is installed.
-- **macOS** — `HARF-Drawing-<version>-macos-<arch>.dmg`: open the disk image
-  and drag **HARF-Drawing** into `Applications`.
+- **macOS (Apple silicon)** — `HARF-Drawing-0.1.0-macos-arm64.dmg`: open the
+  disk image and drag **HARF-Drawing** into `Applications`.
 
 > **Unsigned open-source builds — SmartScreen / Gatekeeper:**
 > **Windows** may show *"Windows protected your PC"*: click **More info** →
@@ -266,6 +268,26 @@ ruff check .
 
 The suite covers unit, invariant, safety, I/O, and headless offscreen Qt GUI
 tests.
+
+### Building & Publishing Releases (Maintainers)
+
+Normal edits to `src/` or `app/` never require touching `packaging/`. To
+publish new installers, either push a version tag:
+
+```bash
+git tag v0.1.1 && git push origin main v0.1.1
+```
+
+or run **Actions → Release → Run workflow** on GitHub. Either path triggers
+[`.github/workflows/release.yml`](.github/workflows/release.yml), which builds
+and publishes the Windows installer `.exe`, Windows portable `.zip`, and macOS
+`.dmg` automatically.
+
+Only two `packaging/` cases exist:
+
+- new runtime non-Python assets (`datas`) or dynamic/lazy imports
+  (`hiddenimports`) → update `packaging/harf_drawing.spec`;
+- new dependencies in `pyproject.toml` → refresh the lockfile with `uv lock`.
 
 ### Original MATLAB version
 
