@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, Qt, QTimer, QUrl
@@ -50,10 +51,35 @@ from src.scaling import solver_inputs_to_scaling
 __all__ = ["MainWindow"]
 
 _GITHUB_URL = "https://github.com/nhj717/HARF-drawing"
-# Anchor bundled assets to the repo root so the app runs from any cwd.
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_LOGO_PATH = _REPO_ROOT / "reference" / "Logo.png"
-_GITHUB_ICON_PATH = _REPO_ROOT / "reference" / "github-mark.png"
+
+
+def _resource_root() -> Path:
+    """Directory holding read-only bundled assets (frozen or dev repo).
+
+    PyInstaller sets ``sys.frozen`` and unpacks spec ``datas`` into
+    ``sys._MEIPASS`` (``--onefile``) or the executable's ``_internal``
+    directory (``--onedir``, also exposed via ``sys._MEIPASS``).  Unfrozen
+    checkouts anchor assets to the repository root so the app runs from
+    any working directory.
+    """
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def get_resource_path(rel: str | Path) -> Path:
+    """Resolve a bundled asset (e.g. ``"reference/Logo.png"``)."""
+    return _resource_root() / rel
+
+
+# Bundled assets: resolved from ``sys._MEIPASS`` in frozen builds and from
+# the repo root otherwise, so the app runs from any cwd either way.
+_REPO_ROOT = _resource_root()
+_LOGO_PATH = get_resource_path("reference/Logo.png")
+_GITHUB_ICON_PATH = get_resource_path("reference/github-mark.png")
 
 
 class MainWindow(QMainWindow):

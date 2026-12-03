@@ -12,6 +12,11 @@ __pycache__/
 # Saved simulation outputs
 *.mat
 
+# Packaging build outputs
+packaging/build/
+artifacts/
+dist/
+
 # OS / editor junk
 .DS_Store
 .idea/

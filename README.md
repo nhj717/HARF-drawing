@@ -29,6 +29,29 @@ The Python port is a **desktop application** (PySide6 + NumPy/SciPy) that runs o
 macOS, Linux, and Windows. No prior Python experience is required — follow the
 steps below in order.
 
+#### Step 0 — Download & Run (Windows & macOS — No Python / `uv` required)
+
+Prebuilt desktop builds are published on the
+[**Releases**](https://github.com/nhj717/HARF-drawing/releases) page — download
+one and run it, nothing else to install:
+
+- **Windows** — `HARF-Drawing-Setup-<version>-win64.exe`: one-click installer
+  (Start Menu shortcut + optional desktop icon, per-user install, no admin
+  rights needed).
+- **Windows (portable)** — `HARF-Drawing-<version>-windows-portable.zip`:
+  unzip anywhere and run `HARF-Drawing.exe`; nothing is installed.
+- **macOS** — `HARF-Drawing-<version>-macos-<arch>.dmg`: open the disk image
+  and drag **HARF-Drawing** into `Applications`.
+
+> **Unsigned open-source builds — SmartScreen / Gatekeeper:**
+> **Windows** may show *"Windows protected your PC"*: click **More info** →
+> **Run anyway**. **macOS** may report an *"unidentified developer"*:
+> right-click the app → **Open** (or run
+> `xattr -dr com.apple.quarantine /Applications/HARF-Drawing.app` once).
+
+The developer instructions below (`git` + `uv`) are only needed to modify or
+rebuild the application yourself.
+
 #### Step 1 — Download the code
 
 **With Git** (recommended):

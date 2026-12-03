@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build Windows (installer + portable zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --locked --no-dev
+
+      - name: Install PyInstaller
+        run: uv pip install "pyinstaller>=6.10"
+
+      - name: Generate icons
+        run: uv run --no-sync python packaging/generate_icons.py
+
+      - name: Build with PyInstaller
+        run: uv run --no-sync pyinstaller packaging/harf_drawing.spec --noconfirm --clean
+
+      - name: Smoke test (self-check)
+        run: dist\HARF-Drawing\HARF-Drawing.exe --self-check
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -n 1)"
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Create portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Compress-Archive -Path dist\HARF-Drawing -DestinationPath "artifacts\HARF-Drawing-${env:VERSION}-windows-portable.zip"
+
+      - name: Locate Inno Setup compiler
+        id: iscc
+        shell: pwsh
+        run: |
+          $isccPath = (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue).Source
+          if (-not $isccPath) {
+            $isccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $isccPath)) {
+            choco install innosetup -y --no-progress
+            $isccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          "ISCC_PATH=${isccPath}" >> $env:GITHUB_OUTPUT
+
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          & "${{ steps.iscc.outputs.ISCC_PATH }}" "packaging\windows\installer.iss" "/DMyAppVersion=$env:VERSION"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: harf-drawing-windows
+          path: artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --locked --no-dev
+
+      - name: Install PyInstaller
+        run: uv pip install "pyinstaller>=6.10"
+
+      - name: Generate icons
+        run: uv run --no-sync python packaging/generate_icons.py
+
+      - name: Build with PyInstaller
+        run: uv run --no-sync pyinstaller packaging/harf_drawing.spec --noconfirm --clean
+
+      - name: Smoke test (self-check)
+        run: dist/HARF-Drawing.app/Contents/MacOS/HARF-Drawing --self-check
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -n 1)"
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build .dmg
+        run: bash packaging/macos/build_dmg.sh "$VERSION" artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: harf-drawing-macos
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

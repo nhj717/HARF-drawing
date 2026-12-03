@@ -8,6 +8,7 @@ dependencies = [
     "scipy>=1.18.1",
     "pyside6>=6.9",
     "matplotlib>=3.10",
+    "pillow>=10.4",
 ]
 
 [project.scripts]

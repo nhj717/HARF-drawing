@@ -170,6 +170,7 @@ source = { editable = "." }
 dependencies = [
     { name = "matplotlib" },
     { name = "numpy" },
+    { name = "pillow" },
     { name = "pyside6" },
     { name = "scipy" },
 ]
@@ -184,6 +185,7 @@ dev = [
 requires-dist = [
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "pillow", specifier = ">=10.4" },
     { name = "pyside6", specifier = ">=6.9" },
     { name = "scipy", specifier = ">=1.18.1" },
 ]
