@@ -69,7 +69,11 @@ from src.scaling import (
     scaling_to_solver_inputs,
     solve_inverse_cane,
 )
-from src.sem_metrology import extract_tiff_pixel_size, load_microscope_image
+from src.sem_metrology import (
+    extract_tiff_pixel_size,
+    load_microscope_image,
+    load_microscope_rgb,
+)
 
 __all__ = [
     "MODE_BACKCALC",
@@ -391,8 +395,8 @@ class ScalingTab(QWidget):
             for i, v in enumerate((0.0003, 0.0002, 0.0001))
         ]
 
-        # -- SEM import button -------------------------------------------------
-        self.importCaneSemButton = QPushButton("Import SEM / Image…")
+        # -- cane image import button ------------------------------------------
+        self.importCaneSemButton = QPushButton("Import Cane Image")
         self.importCaneSemButton.setToolTip(
             "Load a cane cross-section micrograph, estimate its "
             "geometry and apply it to this tab"
@@ -1188,7 +1192,7 @@ class ScalingTab(QWidget):
             self,
             f"Import {stage} cross-section image",
             "",
-            "Images (*.tif *.tiff *.png *.jpg *.jpeg *.bmp);;"
+            "Cane Images (*.png *.jpg *.jpeg *.tif *.tiff);;"
             "All files (*)",
         )
         if not path:
@@ -1196,13 +1200,15 @@ class ScalingTab(QWidget):
         try:
             image = load_microscope_image(path)
             calibration = extract_tiff_pixel_size(path)
+            rgb = load_microscope_rgb(path)
         except Exception as exc:  # noqa: BLE001 - user-facing error
             self._show_error(exc)
             return
         from app.dialogs.sem_inspector import SemInspectorDialog
 
         dlg = SemInspectorDialog(
-            image=image, calibration=calibration, stage=stage, parent=self
+            image=image, calibration=calibration, stage=stage, rgb=rgb,
+            parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return

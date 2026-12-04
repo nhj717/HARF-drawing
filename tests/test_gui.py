@@ -11,6 +11,7 @@ import os
 import re
 import time
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,12 +23,13 @@ from scipy.special import erf
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QLocale, QPoint, QPointF, Qt
-from PySide6.QtGui import QAction, QWheelEvent
+from PySide6.QtGui import QAction, QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QMenu,
@@ -87,7 +89,7 @@ from src.scaling import (
     compute_forward_scaling,
     get_scaling_presets,
 )
-from src.sem_metrology import ScaleCalibration
+from src.sem_metrology import ScaleCalibration, load_microscope_rgb
 from src.solvers import run_direct_simulation, run_optimization
 
 
@@ -1890,7 +1892,7 @@ def test_tab_bar_never_elides(qapp, window) -> None:
 
 
 def test_scaling_tab_sem_import_buttons(qapp, monkeypatch) -> None:
-    """The cane SEM import button opens a file dialog; cancel is a no-op.
+    """The cane image import button opens a cane-image file dialog.
 
     The fiber SEM import button was removed with the unit/preset
     simplification: only the cane button remains.
@@ -1898,16 +1900,29 @@ def test_scaling_tab_sem_import_buttons(qapp, monkeypatch) -> None:
     win = MainWindow()
     s = win.scaling_tab
     before = s.odcEdit.text()
+    captured: dict[str, str] = {}
+
+    def _fake_dialog(*args, **kwargs):
+        captured["filter"] = (
+            args[-1] if args else str(kwargs.get("filter", ""))
+        )
+        return ("", "")
+
     monkeypatch.setattr(
         QFileDialog,
         "getOpenFileName",
-        staticmethod(lambda *a, **k: ("", "")),
+        staticmethod(_fake_dialog),
     )
     assert hasattr(s, "importCaneSemButton")
     assert not hasattr(s, "importFiberSemButton")
+    assert s.importCaneSemButton.text() == "Import Cane Image"
     s.importCaneSemButton.click()
     assert not s.statusLabel.text().startswith("Scaling error")
     assert s.odcEdit.text() == before
+    filt = captured["filter"]
+    for ext in ("*.png", "*.jpg", "*.jpeg", "*.tif", "*.tiff"):
+        assert ext in filt, ext
+    assert "All files (*)" in filt
     win.close()
 
 
@@ -2018,6 +2033,210 @@ def test_scaling_tab_apply_sem_payload_selective(qapp) -> None:
     assert read_double(s.tfEdits[2]) == pytest.approx(0.15, rel=1e-9)
     assert read_double(s.dfEdit) == pytest.approx(124.8, rel=1e-6)
     win.close()
+
+
+def _mpl_event(x, y, button=1, dblclick=False):
+    """Minimal matplotlib button event for inspector-canvas simulation."""
+    return SimpleNamespace(xdata=x, ydata=y, button=button, dblclick=dblclick)
+
+
+def test_scaling_tab_import_cane_image_loads_rgb(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    """_on_import_sem loads grayscale + RGB and passes rgb to the dialog."""
+    img = _sem_two_ring_image()
+    png = tmp_path / "cane.png"
+    h, w = img.shape
+    qimg = QImage(
+        (img * 255.0).astype(np.uint8).tobytes(),
+        w,
+        h,
+        w,
+        QImage.Format.Format_Grayscale8,
+    )
+    assert qimg.save(str(png))
+    win = MainWindow()
+    s = win.scaling_tab
+    seen: dict = {}
+
+    class _FakeDialog:
+        def __init__(
+            self, image=None, calibration=None, stage="cane",
+            *, rgb=None, parent=None,
+        ):
+            seen["image"] = image
+            seen["rgb"] = rgb
+            seen["stage"] = stage
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def payload(self):
+            return SemApplyPayload(stage="cane", od=1.2e-3)
+
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *a, **k: (str(png), "")),
+    )
+    monkeypatch.setattr(
+        "app.dialogs.sem_inspector.SemInspectorDialog", _FakeDialog
+    )
+    s.importCaneSemButton.click()
+    assert seen["stage"] == "cane"
+    assert seen["image"] is not None and seen["image"].ndim == 2
+    assert seen["rgb"] is not None and seen["rgb"].ndim == 3
+    assert read_double(s.odcEdit) == pytest.approx(1.2, rel=1e-9)
+    win.close()
+
+
+def test_sem_inspector_known_od_calibration(qapp) -> None:
+    """Known-OD_c calibration derives the pixel size from the OD circle."""
+    dlg = SemInspectorDialog(image=_sem_two_ring_image(), stage="cane")
+    assert not dlg._pixel_size_m
+    dlg.knownOdEdit.setText("3.8")
+    dlg.knownOdApplyButton.click()
+    # Synthetic cane: OD radius 365 px -> diameter 730 px.
+    assert dlg._pixel_size_m == pytest.approx(3.8e-3 / 730.0, rel=0.02)
+    dlg.close()
+
+
+def test_sem_inspector_circle_targets_and_drag(qapp) -> None:
+    """3-point circles and rim drags update OD_c / ID_c / D_core."""
+    img = _sem_two_ring_image()
+    dlg = SemInspectorDialog(
+        image=img, calibration=ScaleCalibration(2e-6), stage="cane",
+    )
+    pxm = 2e-6
+    # OD_c: a 3-point circumcircle at radius 300 px around the centre.
+    dlg.circleTargetCombo.setCurrentText("OD_c")
+    dlg.toolCircle.click()
+    for th in (0.0, 2.1, 4.2):
+        dlg._on_press(_mpl_event(
+            512.0 + 300.0 * math.cos(th), 512.0 + 300.0 * math.sin(th)
+        ))
+    p_od = dlg.payload()
+    assert p_od.od == pytest.approx(600.0 * pxm, rel=1e-3)
+
+    # ID_c: a rim drag grows the zeta circle, moving D_core (zeta -
+    # ring-1 outer formula) by twice the radial change.
+    p_before = dlg.payload()
+    assert p_before.d_core is not None
+    ze = next(c for c in dlg._effective_circles() if c.kind == "zeta")
+    dlg.toolDrag.click()
+    dlg._on_press(_mpl_event(ze.xc + ze.r, ze.yc))
+    dlg._on_motion(_mpl_event(ze.xc + ze.r + 40.0, ze.yc))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    p_drag = dlg.payload()
+    assert p_drag.d_core == pytest.approx(
+        p_before.d_core + 80.0 * pxm, rel=1e-3
+    )
+
+    # D_core: a 3-point circle at radius 200 px wins over the estimate.
+    dlg.circleTargetCombo.setCurrentText("D_core")
+    dlg.toolCircle.click()
+    for th in (1.0, 3.0, 5.0):
+        dlg._on_press(_mpl_event(
+            512.0 + 200.0 * math.cos(th), 512.0 + 200.0 * math.sin(th)
+        ))
+    p_core = dlg.payload()
+    assert p_core.d_core == pytest.approx(400.0 * pxm, rel=1e-3)
+    dlg.close()
+
+
+def test_sem_inspector_polygon_draw_drag_delete(qapp) -> None:
+    """Multipoint cap1/cap2 polygons drive the payload; vertex drag and
+    delete live-update it, and single-tube tracing preserves n_cap."""
+    img = _sem_two_ring_image()
+    dlg = SemInspectorDialog(
+        image=img, calibration=ScaleCalibration(2e-6), stage="cane",
+    )
+    pxm = 2e-6
+
+    def _trace(ring_text, boundary_text, cx, cy, radius):
+        dlg.polyRingCombo.setCurrentText(ring_text)
+        dlg.polyBoundaryCombo.setCurrentText(boundary_text)
+        dlg.toolPolygon.click()
+        # Square-spaced vertices -> d_eq = r * sqrt(8 / pi) exactly.
+        for k in range(4):
+            th = 0.5 + k * math.pi / 2
+            dlg._on_press(_mpl_event(
+                cx + radius * math.cos(th), cy + radius * math.sin(th)
+            ))
+        dlg.finishPolyButton.click()
+
+    # One representative ring-1 tube (rho = 215 px, bore / wall 85/105)
+    # and one representative ring-2 tube (rho = 245 px, 45/55).
+    _trace("cap1", "Inner (ID)", 512.0 + 215.0, 512.0, 85.0)
+    _trace("cap1", "Outer (OD)", 512.0 + 215.0, 512.0, 105.0)
+    _trace("cap2", "Inner (ID)", 512.0 + 245.0, 512.0, 45.0)
+    _trace("cap2", "Outer (OD)", 512.0 + 245.0, 512.0, 55.0)
+
+    p = dlg.payload()
+    # A 4-vertex polygon at radius r has d_eq = r * sqrt(8 / pi).
+    d1 = 85.0 * math.sqrt(8.0 / math.pi)
+    t1 = 0.5 * (105.0 - 85.0) * math.sqrt(8.0 / math.pi)
+    d2 = 45.0 * math.sqrt(8.0 / math.pi)
+    assert p.ring_bore[0] == pytest.approx(d1 * pxm, rel=1e-3)
+    assert p.ring_wall[0] == pytest.approx(t1 * pxm, rel=1e-3)
+    assert p.ring_bore[1] == pytest.approx(d2 * pxm, rel=1e-3)
+    assert len(p.ring_bore) == 2 and len(p.ring_wall) == 2
+    # < 3 traced cap1 pairs -> the detected n_cap is preserved (not 1).
+    assert p.n_cap is not None
+    assert p.n_cap == dlg._estimate.n_cap
+    assert p.n_cap > 1
+
+    # Drag one vertex of the ring-1 inner polygon.
+    inner = next(
+        q for q in dlg._polygons if q.ring == 1 and q.kind == "cap_inner"
+    )
+    v0 = inner.vertices[0].copy()
+    dlg.toolDrag.click()
+    dlg._on_press(_mpl_event(v0[0], v0[1]))
+    dlg._on_motion(_mpl_event(v0[0] + 25.0, v0[1] - 10.0))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    assert inner.vertices[0][0] == pytest.approx(v0[0] + 25.0)
+    p2 = dlg.payload()
+    assert p2.ring_bore[0] != pytest.approx(p.ring_bore[0], abs=1e-12)
+
+    # Delete the selected (dragged) polygon: the ring-1 pair vanishes
+    # and ring 1 falls back to the circular estimate while cap2 stays.
+    dlg.deletePolyButton.click()
+    assert all(
+        not (q.ring == 1 and q.kind == "cap_inner") for q in dlg._polygons
+    )
+    p3 = dlg.payload()
+    assert p3.ring_bore[0] == pytest.approx(170.0 * pxm, rel=0.05)
+    assert p3.ring_bore[1] == pytest.approx(d2 * pxm, rel=1e-3)
+
+    # Clear Ring removes the remaining cap2 polygons of the active ring.
+    dlg.polyRingCombo.setCurrentText("cap2")
+    dlg.clearRingButton.click()
+    assert not dlg._polygons
+    dlg.close()
+
+
+def test_sem_inspector_auto_select_reference(qapp) -> None:
+    """Auto Select populates editable polygons from a real cane image."""
+    ref = Path(__file__).resolve().parents[1] / "reference" / "cane_image.png"
+    if not ref.is_file():
+        pytest.skip("reference/cane_image.png not available")
+    rgb = load_microscope_rgb(ref)
+    dlg = SemInspectorDialog(image=None, rgb=rgb, stage="cane")
+    dlg.autoSelectButton.click()
+    assert dlg._polygons
+    kinds = {c.kind for c in dlg._effective_circles()}
+    assert {"od", "zeta"} <= kinds
+    # Post-detection vertex adjustment.
+    poly = dlg._polygons[0]
+    v0 = poly.vertices[0].copy()
+    dlg.toolDrag.click()
+    dlg._on_press(_mpl_event(v0[0], v0[1]))
+    dlg._on_motion(_mpl_event(v0[0] + 4.0, v0[1] + 3.0))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    assert poly.vertices[0][0] != v0[0]
+    assert poly.vertices[0][1] != v0[1]
+    dlg.close()
 
 
 # ---------------------------------------------------------------------------
