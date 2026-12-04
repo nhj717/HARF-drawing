@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import sys
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, Qt, QTimer, QUrl
@@ -20,11 +19,13 @@ from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QLabel,
     QMainWindow,
     QStatusBar,
     QTabWidget,
 )
 
+from app.dialogs.update_dialog import UpdateDialog
 from app.tabs.tab_capillaries import CapillariesTab
 from app.tabs.tab_direct import DirectTab
 from app.tabs.tab_jacket import JacketTab
@@ -32,6 +33,7 @@ from app.tabs.tab_optimization import OptimizationTab
 from app.tabs.tab_parameters import ParameterTab
 from app.tabs.tab_scaling import ScalingTab
 from app.theme import build_cyberpunk_qss, set_application_font
+from app.updater import get_app_version, resource_root
 from app.widgets.no_wheel import install_no_wheel_filter
 from app.workers import OptimizationWorker, SimulationWorker
 from src.io_utils import (
@@ -53,21 +55,11 @@ __all__ = ["MainWindow"]
 _GITHUB_URL = "https://github.com/nhj717/HARF-drawing"
 
 
-def _resource_root() -> Path:
-    """Directory holding read-only bundled assets (frozen or dev repo).
-
-    PyInstaller sets ``sys.frozen`` and unpacks spec ``datas`` into
-    ``sys._MEIPASS`` (``--onefile``) or the executable's ``_internal``
-    directory (``--onedir``, also exposed via ``sys._MEIPASS``).  Unfrozen
-    checkouts anchor assets to the repository root so the app runs from
-    any working directory.
-    """
-    if getattr(sys, "frozen", False):
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            return Path(meipass)
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
+# Zero-duplication asset resolution: the single canonical (frozen
+# ``sys._MEIPASS``-aware) implementation lives in ``app.updater``.
+# The alias preserves ``app.main_window._resource_root`` for existing
+# callers and tests.
+_resource_root = resource_root
 
 
 def get_resource_path(rel: str | Path) -> Path:
@@ -130,6 +122,7 @@ class MainWindow(QMainWindow):
 
         self._direct_worker: SimulationWorker | None = None
         self._optimization_worker: OptimizationWorker | None = None
+        self._update_dialog: UpdateDialog | None = None
         # Last successfully built inputs (skips no-op cross-tab refreshes).
         self._last_cross_tab_inputs: SimulationInputs | None = None
 
@@ -197,6 +190,12 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.load_action)
         toolbar.addAction(self.save_action)
         toolbar.addAction(self.reset_action)
+        # Update checks are strictly user-initiated: the action only
+        # opens the dialog (no network call happens here, and none at
+        # startup).
+        self.update_action = QAction("Check for Updates...", self)
+        self.update_action.triggered.connect(self._open_update_dialog)
+        toolbar.addAction(self.update_action)
 
         if _GITHUB_ICON_PATH.exists():
             self.github_action = QAction(
@@ -207,14 +206,41 @@ class MainWindow(QMainWindow):
             )
             toolbar.addAction(self.github_action)
 
+        help_menu = self.menuBar().addMenu("&Help")
+        help_update_action = QAction("Check for &Updates...", self)
+        help_update_action.triggered.connect(self._open_update_dialog)
+        help_menu.addAction(help_update_action)
+        self.help_update_action = help_update_action
+
     def _build_statusbar(self) -> None:
         sb = QStatusBar()
         self.setStatusBar(sb)
         sb.showMessage("Ready.")
+        self.version_label = QLabel(f"v{get_app_version()}")
+        self.version_label.setToolTip("Application version")
+        sb.addPermanentWidget(self.version_label)
 
     def _apply_icons(self) -> None:
         if _LOGO_PATH.exists():
             self.setWindowIcon(QIcon(QPixmap(str(_LOGO_PATH))))
+
+    # -- update dialog ---------------------------------------------------------
+    def _open_update_dialog(self) -> None:
+        """Open the (non-modal) update dialog; never checks on startup."""
+        if self._update_dialog is not None:
+            self._update_dialog.raise_()
+            self._update_dialog.activateWindow()
+            return
+        dialog = UpdateDialog(self)
+        self._update_dialog = dialog
+        dialog.finished.connect(self._on_update_dialog_finished)
+        dialog.show()
+
+    def _on_update_dialog_finished(self) -> None:
+        dialog = self._update_dialog
+        self._update_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
 
     def _wire_tabs(self) -> None:
         self.parameter_tab.inputs_changed.connect(
@@ -577,6 +603,12 @@ class MainWindow(QMainWindow):
 
     # -- shutdown -------------------------------------------------------------------
     def closeEvent(self, event) -> None:  # (Qt override)
+        # Close the update dialog first so its workers are joined
+        # (closeEvent waits up to 5 s per worker) before this window
+        # and its child QThreads are destroyed.
+        if self._update_dialog is not None:
+            self._update_dialog.close()
+            self._update_dialog = None
         for worker in (self._direct_worker, self._optimization_worker):
             if worker is not None and worker.isRunning():
                 worker.cancel()

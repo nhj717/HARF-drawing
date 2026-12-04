@@ -44,6 +44,13 @@ ICON_DIR = ROOT / "packaging" / "build"
 ICON_WIN = ICON_DIR / "harf_drawing.ico"
 ICON_MAC = ICON_DIR / "harf_drawing.icns"
 
+# Persist the exact build version next to the generated icons so that
+# frozen builds (and CI) can read it back without importlib.metadata.
+# The file is also bundled into the app via ``datas`` below.
+ICON_DIR.mkdir(parents=True, exist_ok=True)
+VERSION_FILE = ICON_DIR / "VERSION"
+VERSION_FILE.write_text(VERSION + "\n", encoding="utf-8")
+
 a = Analysis(
     [str(ROOT / "app" / "main.py")],
     pathex=[str(ROOT)],
@@ -51,6 +58,8 @@ a = Analysis(
     datas=[
         (str(ROOT / "reference" / "Logo.png"), "reference"),
         (str(ROOT / "reference" / "github-mark.png"), "reference"),
+        (str(ROOT / "pyproject.toml"), "."),
+        (str(VERSION_FILE), "."),
     ],
     hiddenimports=[
         "PIL",

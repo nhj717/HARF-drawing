@@ -89,6 +89,15 @@ def _self_check() -> int:
             importlib.import_module(module_name)
         except Exception as exc:  # report and keep checking, do not crash
             failures.append(f"cannot import {module_name}: {exc}")
+    try:
+        from app.updater import get_app_version
+
+        app_version = get_app_version()
+    except Exception as exc:  # report and keep checking, do not crash
+        failures.append(f"cannot determine app version: {exc}")
+    else:
+        if not app_version:
+            failures.append("app version resolved to an empty string")
     from app.main_window import _GITHUB_ICON_PATH, _LOGO_PATH
 
     for label, path in (

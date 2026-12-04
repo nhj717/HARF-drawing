@@ -21,8 +21,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def test_resource_root_unfrozen_anchors_to_repo_root() -> None:
     from app import main_window as mw
+    from app import updater
 
     assert mw._resource_root() == REPO_ROOT
+    # Zero duplication: MainWindow delegates to the canonical updater
+    # implementation (same function object).
+    assert mw._resource_root is updater.resource_root
     assert mw._LOGO_PATH == REPO_ROOT / "reference" / "Logo.png"
     assert mw._GITHUB_ICON_PATH == REPO_ROOT / "reference" / "github-mark.png"
     assert mw._LOGO_PATH.is_file()

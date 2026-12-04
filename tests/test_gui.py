@@ -10,6 +10,7 @@ import math
 import os
 import re
 import time
+import urllib.request
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,7 +22,7 @@ from scipy.special import erf
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QLocale, QPoint, QPointF, Qt
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtGui import QAction, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -29,16 +30,20 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QMenu,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
+    QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
+from app import updater
 from app.dialogs.sem_inspector import SemApplyPayload, SemInspectorDialog
+from app.dialogs.update_dialog import UpdateDialog
 from app.main import main
 from app.main_window import MainWindow
 from app.tabs.tab_scaling import (
@@ -2820,3 +2825,126 @@ def test_scaling_cane_stack_table_nested_reset(qapp) -> None:
         "ID_c2 (mm)", "OD_c2 (mm)", "ID_c2/OD_c2", "thickness_c2 (mm)",
     ]
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# A12: update dialog (menu/toolbar wiring, no startup network calls)
+# ---------------------------------------------------------------------------
+
+
+def test_main_window_startup_makes_zero_network_calls(
+    qapp, monkeypatch
+) -> None:
+    """Constructing the main window never touches the network."""
+    calls: list = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _record)
+    win = MainWindow()
+    try:
+        assert win.windowTitle() == "HARF Drawing Simulation Workstation"
+        # The status-bar permanent widget carries the version.
+        assert win.version_label.text() == f"v{updater.get_app_version()}"
+    finally:
+        win.close()
+    assert calls == []
+
+
+def test_update_action_on_toolbar_and_help_menu(qapp) -> None:
+    """"Check for Updates..." lives on the Main toolbar and Help menu."""
+    win = MainWindow()
+    try:
+        toolbars = [
+            tb for tb in win.findChildren(QToolBar)
+            if tb.windowTitle() == "Main"
+        ]
+        assert len(toolbars) == 1
+        toolbar_texts = [a.text() for a in toolbars[0].actions()]
+        assert "Check for Updates..." in toolbar_texts
+        help_menu = next(
+            m
+            for m in win.findChildren(QMenu)
+            if m.title().replace("&", "") == "Help"
+        )
+        menu_texts = [a.text() for a in help_menu.actions()]
+        assert "Check for &Updates..." in menu_texts
+        assert isinstance(win.update_action, QAction)
+    finally:
+        win.close()
+
+
+def test_update_dialog_open_close_with_mocked_fetch(
+    qapp, monkeypatch
+) -> None:
+    """Opening the dialog runs the (mocked) check, populates the UI and
+    joins the worker thread on close (zero live network calls)."""
+    import app.workers as workers_mod
+
+    def fake_fetch(
+        repo="nhj717/HARF-drawing", current_version=None, timeout=15.0
+    ):
+        return updater.UpdateCheckResult(
+            status=updater.UpdateStatus.UPDATE_AVAILABLE,
+            current_version="0.1.0",
+            latest_version="v0.2.0",
+            release=updater.ReleaseInfo(
+                tag="v0.2.0",
+                name="v0.2.0",
+                html_url=(
+                    "https://github.com/nhj717/HARF-drawing/releases/"
+                    "tag/v0.2.0"
+                ),
+                prerelease=False,
+                published_at=None,
+                assets=(
+                    updater.ReleaseAsset("SHA256SUMS.txt", "https://u/s"),
+                ),
+                body="## Release notes\n- faster drawing",
+            ),
+        )
+
+    monkeypatch.setattr(workers_mod, "fetch_latest_release", fake_fetch)
+    win = MainWindow()
+    try:
+        win.update_action.trigger()
+        dlg = win._update_dialog
+        assert isinstance(dlg, UpdateDialog)
+        # Pump until the queued check result lands in the UI.
+        deadline = time.monotonic() + 5.0
+        while (
+            dlg._check_worker is None or dlg._check_worker.isRunning()
+        ) and time.monotonic() < deadline:
+            qapp.processEvents()
+        deadline = time.monotonic() + 5.0
+        while (
+            "v0.2.0" not in dlg.status_label.text()
+            and time.monotonic() < deadline
+        ):
+            qapp.processEvents()
+        assert "v0.2.0" in dlg.status_label.text()
+        # Release notes body from the GitHub payload is displayed.
+        assert (
+            dlg.notes_edit.toPlainText() == "## Release notes\n- faster "
+            "drawing"
+        )
+        # SOURCE_GIT has no downloadable asset: refusal, no action button.
+        assert not dlg.action_button.isVisibleTo(dlg)
+        worker = dlg._check_worker
+        assert worker is not None
+        dlg.close()
+        qapp.processEvents()
+        assert not worker.isRunning()
+        assert win._update_dialog is None
+    finally:
+        if win._update_dialog is not None:
+            win._update_dialog.close()
+        win.close()
+
+
+def test_dialogs_package_exports_update_dialog() -> None:
+    from app.dialogs import UpdateDialog as ReExported
+    from app.dialogs.update_dialog import UpdateDialog as Direct
+
+    assert ReExported is Direct
