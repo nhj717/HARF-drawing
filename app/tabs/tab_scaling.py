@@ -497,7 +497,7 @@ class ScalingTab(QWidget):
             )
 
         # -- cane & stack parameter table ---------------------------------------
-        self.caneStackBox = QGroupBox("Cane & Stack parameter table")
+        self.caneStackBox = QGroupBox("Cane & Stack parameter table [mm]")
         cane_stack_layout = QVBoxLayout(self.caneStackBox)
         self.caneStackMetaLabel = QLabel(
             "Click 'Cane -> Stack' to populate."
@@ -940,7 +940,7 @@ class ScalingTab(QWidget):
         """Rebuild the Stack (Stage 0) vs Cane (Stage E) parameter table.
 
         Length rows are rendered in mm while the dimensionless
-        ``Outer ID/OD`` and per-ring ``Cap. i ID/OD`` ratios stay
+        ``ID_c/OD_c`` and per-ring ``ID_ci/OD_ci`` ratios stay
         invariant; unpopulated cells read ``--``.
         """
         stack = self._stack
@@ -953,54 +953,45 @@ class ScalingTab(QWidget):
             min(nb, len(stack.d_st), len(cane.d_c)) if populated else nb
         )
         labels: list[str] = [
-            f"OD ({unit})",
-            f"ID / Inner env. ({unit})",
-            "Outer ID/OD",
-            f"Outer wall ({unit})",
-            f"ζ bundle env. ({unit})",
-            f"D_core ({unit})",
+            f"ID_c ({unit})",
+            f"OD_c ({unit})",
+            "ID_c/OD_c",
+            f"thickness_c ({unit})",
         ]
         for i in range(n_ring):
             labels.extend((
-                f"d_{i + 1} bore ID ({unit})",
-                f"t_{i + 1} wall ({unit})",
-                f"Δ_{i + 1} cap. OD ({unit})",
-                f"Cap. {i + 1} ID/OD (d_{i + 1}/Δ_{i + 1})",
+                f"ID_c{i + 1} ({unit})",
+                f"OD_c{i + 1} ({unit})",
+                f"ID_c{i + 1}/OD_c{i + 1}",
+                f"thickness_c{i + 1} ({unit})",
             ))
         stack_vals: list[str] = []
         cane_vals: list[str] = []
         if populated:
             stack_vals.extend((
-                _cs_number(stack.OD_stack * inv),
                 _cs_number(stack.ID_stack * inv),
+                _cs_number(stack.OD_stack * inv),
                 _cs_ratio(stack.ID_stack, stack.OD_stack),
                 _cs_number(0.5 * (stack.OD_stack - stack.ID_stack) * inv),
-                _cs_number(stack.zeta_st * inv),
-                _cs_number(stack.D_core_st * inv),
             ))
             cane_vals.extend((
-                _cs_number(cane.OD_c * inv),
                 _cs_number(cane.zeta_c * inv),
+                _cs_number(cane.OD_c * inv),
                 _cs_ratio(cane.zeta_c, cane.OD_c),
                 _cs_number(0.5 * (cane.OD_c - cane.zeta_c) * inv),
-                _cs_number(cane.zeta_c * inv),
-                _cs_number(cane.D_core_c * inv),
             ))
             for i in range(n_ring):
-                d_st, t_st = stack.d_st[i], stack.t_st[i]
-                d_c, t_c = cane.d_c[i], cane.t_c[i]
-                D_st, D_c = d_st + 2.0 * t_st, d_c + 2.0 * t_c
                 stack_vals.extend((
-                    _cs_number(d_st * inv),
-                    _cs_number(t_st * inv),
-                    _cs_number(D_st * inv),
-                    _cs_ratio(d_st, D_st),
+                    _cs_number(stack.d_st[i] * inv),
+                    _cs_number(stack.Delta_st[i] * inv),
+                    _cs_ratio(stack.d_st[i], stack.Delta_st[i]),
+                    _cs_number(stack.t_st[i] * inv),
                 ))
                 cane_vals.extend((
-                    _cs_number(d_c * inv),
-                    _cs_number(t_c * inv),
-                    _cs_number(D_c * inv),
-                    _cs_ratio(d_c, D_c),
+                    _cs_number(cane.d_c[i] * inv),
+                    _cs_number(cane.Delta_c[i] * inv),
+                    _cs_ratio(cane.d_c[i], cane.Delta_c[i]),
+                    _cs_number(cane.t_c[i] * inv),
                 ))
         else:
             stack_vals = ["--"] * len(labels)

@@ -1692,20 +1692,22 @@ def test_scaling_stack_render_all_nested_capillaries(qapp) -> None:
         assert len(stack.d_st) == nb
         assert "Scaling error" not in s.statusLabel.text()
         table = s.caneStackTable
-        # 6 shared rows + 4 rows per enabled nested ring.
-        assert table.rowCount() == 6 + 4 * nb
+        # 4 outer-tube rows + 4 rows per enabled nested ring.
+        assert table.rowCount() == 4 + 4 * nb
         for i, (d, t) in enumerate(
             zip(stack.d_st, stack.t_st, strict=True), start=1
         ):
-            d_cell = table.item(6 + 4 * (i - 1), 1).text()
-            t_cell = table.item(6 + 4 * (i - 1) + 1, 1).text()
+            d_cell = table.item(4 + 4 * (i - 1), 1).text()
+            t_cell = table.item(4 + 4 * (i - 1) + 3, 1).text()
             assert d_cell == f"{d * 1e3:.6g}"
             assert t_cell == f"{t * 1e3:.6g}"
         # Rows for disabled rings (nb+1..3) are absent entirely.
         labels = [table.item(r, 0).text() for r in range(table.rowCount())]
         for i in range(nb + 1, 4):
-            assert not any(f"d_{i} " in lab for lab in labels)
-            assert not any(f"t_{i} " in lab for lab in labels)
+            assert not any(lab.startswith(f"ID_c{i} ") for lab in labels)
+            assert not any(
+                lab.startswith(f"thickness_c{i} ") for lab in labels
+            )
     win.close()
 
 
@@ -2675,6 +2677,7 @@ def test_scaling_cane_stack_table_layout_and_headers(qapp) -> None:
         for c in range(s.caneStackTable.columnCount())
     ]
     assert headers == ["Parameter", "Stack (Stage 0)", "Cane (Stage E)"]
+    assert s.caneStackBox.title() == "Cane & Stack parameter table [mm]"
     # Read-only and never collapsed inside the scroll pane.
     assert (
         s.caneStackTable.editTriggers()
@@ -2696,53 +2699,68 @@ def test_scaling_cane_stack_table_forward_populates(qapp) -> None:
     assert stack is not None and cane is not None
     table = s.caneStackTable
     labels = _cs_labels(s)
-    # 6 envelope rows + 4 per nested ring (default nb = 1).
-    assert table.rowCount() == 10
-    for prefix in (
-        "OD (", "ID / Inner env. (", "Outer ID/OD", "Outer wall (",
-        "ζ bundle env. (", "D_core (",
-        "d_1 bore ID (", "t_1 wall (", "Δ_1 cap. OD (", "Cap. 1 ID/OD",
-    ):
-        assert any(lab.startswith(prefix) for lab in labels), prefix
+    # 4 outer-tube rows + 4 per nested ring (default nb = 1).
+    assert table.rowCount() == 8
+    assert labels == [
+        "ID_c (mm)",
+        "OD_c (mm)",
+        "ID_c/OD_c",
+        "thickness_c (mm)",
+        "ID_c1 (mm)",
+        "OD_c1 (mm)",
+        "ID_c1/OD_c1",
+        "thickness_c1 (mm)",
+    ]
+    # Removed legacy envelope rows never reappear.
+    for forbidden in ("_j", "ζ bundle env.", "D_core"):
+        assert not any(forbidden in lab for lab in labels), forbidden
     meta = s.caneStackMetaLabel.text()
     assert "Cane → Stack" in meta
     assert "S_stack" in meta
     assert "S_ie,st" in meta
     assert "S_ce,st" in meta
     # Values match the stored stack / cane snapshots (SI -> mm).
-    r_od = next(r for r, lab in enumerate(labels) if lab.startswith("OD ("))
+    r_id = labels.index("ID_c (mm)")
+    assert float(table.item(r_id, 1).text()) == pytest.approx(
+        stack.ID_stack * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_id, 2).text()) == pytest.approx(
+        cane.zeta_c * 1e3, rel=1e-4
+    )
+    r_od = labels.index("OD_c (mm)")
     assert float(table.item(r_od, 1).text()) == pytest.approx(
         stack.OD_stack * 1e3, rel=1e-4
     )
     assert float(table.item(r_od, 2).text()) == pytest.approx(
         cane.OD_c * 1e3, rel=1e-4
     )
-    r_wall = next(
-        r for r, lab in enumerate(labels) if lab.startswith("Outer wall")
-    )
+    r_wall = labels.index("thickness_c (mm)")
     assert float(table.item(r_wall, 1).text()) == pytest.approx(
         0.5 * (stack.OD_stack - stack.ID_stack) * 1e3, rel=1e-4
     )
     assert float(table.item(r_wall, 2).text()) == pytest.approx(
         0.5 * (cane.OD_c - cane.zeta_c) * 1e3, rel=1e-4
     )
-    r_zeta = next(
-        r for r, lab in enumerate(labels) if lab.startswith("ζ bundle env.")
-    )
-    assert float(table.item(r_zeta, 1).text()) == pytest.approx(
-        stack.zeta_st * 1e3, rel=1e-4
-    )
-    assert float(table.item(r_zeta, 2).text()) == pytest.approx(
-        cane.zeta_c * 1e3, rel=1e-4
-    )
-    r_d = next(
-        r for r, lab in enumerate(labels) if lab.startswith("d_1 bore")
-    )
+    r_d = labels.index("ID_c1 (mm)")
     assert float(table.item(r_d, 1).text()) == pytest.approx(
         stack.d_st[0] * 1e3, rel=1e-4
     )
     assert float(table.item(r_d, 2).text()) == pytest.approx(
         cane.d_c[0] * 1e3, rel=1e-4
+    )
+    r_delta = labels.index("OD_c1 (mm)")
+    assert float(table.item(r_delta, 1).text()) == pytest.approx(
+        stack.Delta_st[0] * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_delta, 2).text()) == pytest.approx(
+        cane.Delta_c[0] * 1e3, rel=1e-4
+    )
+    r_t = labels.index("thickness_c1 (mm)")
+    assert float(table.item(r_t, 1).text()) == pytest.approx(
+        stack.t_st[0] * 1e3, rel=1e-4
+    )
+    assert float(table.item(r_t, 2).text()) == pytest.approx(
+        cane.t_c[0] * 1e3, rel=1e-4
     )
     win.close()
 
@@ -2759,13 +2777,14 @@ def test_scaling_cane_stack_table_fixed_mm_units(qapp) -> None:
     table = s.caneStackTable
     labels = _cs_labels(s)
     for prefix in (
-        "OD (", "ID / Inner env. (", "Outer wall (",
-        "ζ bundle env. (", "D_core (", "d_1 bore ID (", "t_1 wall (",
+        "ID_c (", "OD_c (", "thickness_c (",
+        "ID_c1 (", "OD_c1 (", "thickness_c1 (",
     ):
         lab = next(x for x in labels if x.startswith(prefix))
         assert lab.endswith("(mm)"), lab
-    assert "Outer ID/OD" in labels  # dimensionless: no unit suffix
-    r_od = next(r for r, lab in enumerate(labels) if lab.startswith("OD ("))
+    assert "ID_c/OD_c" in labels  # dimensionless: no unit suffix
+    assert "ID_c1/OD_c1" in labels
+    r_od = labels.index("OD_c (mm)")
     assert float(table.item(r_od, 1).text()) == pytest.approx(
         stack.OD_stack * 1e3, rel=1e-4
     )
@@ -2793,6 +2812,11 @@ def test_scaling_cane_stack_table_nested_reset(qapp) -> None:
     assert s._stack_cane is None
     assert s.caneStackTable.item(0, 1).text() == "--"
     assert "populate" in s.caneStackMetaLabel.text()
-    # Two rings now: 6 + 4 * 2 placeholder rows.
-    assert s.caneStackTable.rowCount() == 14
+    # Two rings now: 4 + 4 * 2 placeholder rows.
+    assert s.caneStackTable.rowCount() == 12
+    assert _cs_labels(s) == [
+        "ID_c (mm)", "OD_c (mm)", "ID_c/OD_c", "thickness_c (mm)",
+        "ID_c1 (mm)", "OD_c1 (mm)", "ID_c1/OD_c1", "thickness_c1 (mm)",
+        "ID_c2 (mm)", "OD_c2 (mm)", "ID_c2/OD_c2", "thickness_c2 (mm)",
+    ]
     win.close()
