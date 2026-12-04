@@ -62,6 +62,7 @@ from src.scaling import (
     ScalingResult,
     SolverHandoff,
     StackGeometry,
+    StageGeometry,
     cane_to_stack,
     compute_forward_scaling,
     get_scaling_presets,
@@ -118,23 +119,35 @@ _STAGE_HEADER_TOOLTIPS: tuple[str, ...] = (
 )
 
 STAGE_ROWS: tuple[tuple[str, str], ...] = (
-    ("ζ envelope", "zeta"),
-    ("D_core", "D_core"),
-    ("d (bores)", "d"),
-    ("t (walls)", "t"),
-    ("Δ (ring OD)", "Delta"),
-    ("OD_cane", "OD_cane"),
-    ("ID_j", "ID_j"),
     ("OD_j", "OD_j"),
-    ("Γ = d/Δ", "Gamma"),
-    ("η = d1/D_core", "eta"),
-    ("δ (cap gap)", "delta"),
-    ("γ (ring area %)", "gamma_pct"),
+    ("ID_j", "ID_j"),
+    ("OD_c", "OD_cane"),
+    ("ID_c", "zeta"),
+    ("D_core", "D_core"),
+    ("delta (cap gap)", "delta"),
+    ("d1", "d1"),
+    ("d1 / D_core", "eta"),
+    ("t1", "t1"),
+    ("d2", "d2"),
+    ("d2 / d1", "d2_over_d1"),
+    ("t2", "t2"),
+    ("d3", "d3"),
+    ("d3 / d2", "d3_over_d2"),
+    ("t3", "t3"),
 )
 
+# Length-valued rows render in mm (value * 1000.0); everything else is
+# a dimensionless ratio.
 _LENGTH_ATTRS = frozenset(
-    {"zeta", "D_core", "d", "t", "Delta", "OD_cane", "ID_j", "OD_j",
-     "delta"}
+    {
+        "OD_j", "ID_j", "OD_cane", "zeta", "D_core", "delta",
+        "d1", "t1", "d2", "t2", "d3", "t3",
+    }
+)
+
+_ID_C_TOOLTIP = (
+    "ID_c = ζ = D_core + 2·(d1 + 2·t1) — inner bore / capillary-bundle "
+    "outer envelope"
 )
 
 _FLAGS: tuple[tuple[str, str], ...] = (
@@ -196,6 +209,37 @@ def _cs_ratio(numerator: float, denominator: float) -> str:
     ):
         return f"{numerator / denominator:.6g}"
     return "--"
+
+
+def _stage_row_value(stage: StageGeometry, attr: str) -> float:
+    """Resolve one stage-table cell (``math.nan`` when ring/absent)."""
+    if attr in ("d1", "d2", "d3"):
+        idx = int(attr[1]) - 1
+        return stage.d[idx] if idx < len(stage.d) else math.nan
+    if attr in ("t1", "t2", "t3"):
+        idx = int(attr[1]) - 1
+        return stage.t[idx] if idx < len(stage.t) else math.nan
+    if attr == "d2_over_d1":
+        if (
+            len(stage.d) < 2
+            or not math.isfinite(stage.d[0])
+            or stage.d[0] <= 0.0
+        ):
+            return math.nan
+        return stage.d[1] / stage.d[0]
+    if attr == "d3_over_d2":
+        if (
+            len(stage.d) < 3
+            or not math.isfinite(stage.d[1])
+            or stage.d[1] <= 0.0
+        ):
+            return math.nan
+        return stage.d[2] / stage.d[1]
+    value = getattr(stage, attr)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
 
 
 class _FlagBadge(QLabel):
@@ -421,7 +465,10 @@ class ScalingTab(QWidget):
             QAbstractItemView.EditTrigger.NoEditTriggers
         )
         for r, (label, _attr) in enumerate(STAGE_ROWS):
-            self.stageTable.setItem(r, 0, QTableWidgetItem(label))
+            label_item = QTableWidgetItem(label)
+            if label == "ID_c":
+                label_item.setToolTip(_ID_C_TOOLTIP)
+            self.stageTable.setItem(r, 0, label_item)
         for c, tip in enumerate(_STAGE_HEADER_TOOLTIPS, start=1):
             header_item = self.stageTable.horizontalHeaderItem(c)
             if header_item is not None:
@@ -1090,16 +1137,10 @@ class ScalingTab(QWidget):
         for r, (_label, attr) in enumerate(STAGE_ROWS):
             is_length = attr in _LENGTH_ATTRS
             for c, name in enumerate(_STAGE_COLS, start=1):
-                value = getattr(result.stages[name], attr)
-                if isinstance(value, tuple):
-                    value = value[0] if value else math.nan
-                try:
-                    number = float(value)
-                except (TypeError, ValueError):
-                    number = math.nan
+                number = _stage_row_value(result.stages[name], attr)
                 if is_length:
                     number *= inv
-                text = f"{number:.6g}" if math.isfinite(number) else "--"
+                text = _cs_number(number)
                 item = self.stageTable.item(r, c)
                 if item is None:
                     self.stageTable.setItem(r, c, QTableWidgetItem(text))

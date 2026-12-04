@@ -1389,16 +1389,98 @@ def test_scaling_tab_forward_matches_engine(window: MainWindow) -> None:
         assert s._result.stages[name].zeta == pytest.approx(
             res.stages[name].zeta, rel=1e-9
         )
-    zeta_row = next(
+    id_c_row = next(
         i for i, (_label, attr) in enumerate(ScalingTab.STAGE_ROWS)
         if attr == "zeta"
     )
-    assert float(s.stageTable.item(zeta_row, 1).text()) == pytest.approx(
+    assert s.stageTable.item(id_c_row, 0).text() == "ID_c"
+    assert "ζ" in s.stageTable.item(id_c_row, 0).toolTip()
+    assert float(s.stageTable.item(id_c_row, 1).text()) == pytest.approx(
         res.stages["E"].zeta * 1e3, rel=1e-6
     )
     assert s.allOkBadge.is_ok is True
     assert not s.caneCanvas.slider_row.isVisibleTo(s.caneCanvas)
     assert not s.fiberCanvas.slider_row.isVisibleTo(s.fiberCanvas)
+
+
+def test_scaling_stage_table_parameter_order_and_nested_rings(
+    window: MainWindow,
+) -> None:
+    """The E->I stage table lists the 15 parameters in the exact order
+    (OD_j .. t3) with per-ring d/t rows; absent rings render ``--``."""
+    s = window.scaling_tab
+    assert isinstance(s, ScalingTab)
+    expected_labels = [
+        "OD_j", "ID_j", "OD_c", "ID_c", "D_core", "delta (cap gap)",
+        "d1", "d1 / D_core", "t1", "d2", "d2 / d1", "t2",
+        "d3", "d3 / d2", "t3",
+    ]
+    assert s.stageTable.rowCount() == 15
+    labels = [
+        s.stageTable.item(r, 0).text() for r in range(s.stageTable.rowCount())
+    ]
+    assert labels == expected_labels
+    assert [attr for _label, attr in ScalingTab.STAGE_ROWS] == [
+        "OD_j", "ID_j", "OD_cane", "zeta", "D_core", "delta",
+        "d1", "eta", "t1", "d2", "d2_over_d1", "t2",
+        "d3", "d3_over_d2", "t3",
+    ]
+
+    def row(attr: str) -> int:
+        return next(
+            i for i, (_label, a) in enumerate(ScalingTab.STAGE_ROWS)
+            if a == attr
+        )
+
+    # Startup default is the 1-ring preset: rings 2/3 are absent.
+    assert s._result is not None
+    assert len(s._result.stages["E"].d) == 1
+    for attr in ("d2", "d2_over_d1", "t2", "d3", "d3_over_d2", "t3"):
+        for c in range(1, 6):
+            assert s.stageTable.item(row(attr), c).text() == "--", attr
+
+    # 3-ring mode: every one of the 15 rows populates for all stages,
+    # matching StageGeometry (lengths in mm, ratios dimensionless).
+    s.nestedSpinBox.setValue(3)
+    assert s._result is not None
+    res = s._result
+    assert len(res.stages["E"].d) == 3
+    for c, stage_name in enumerate(("E", "F", "G", "H", "I"), start=1):
+        stage = res.stages[stage_name]
+        expected = {
+            "OD_j": stage.OD_j * 1e3,
+            "ID_j": stage.ID_j * 1e3,
+            "OD_cane": stage.OD_cane * 1e3,
+            "zeta": stage.zeta * 1e3,
+            "D_core": stage.D_core * 1e3,
+            "delta": stage.delta * 1e3,
+            "d1": stage.d[0] * 1e3,
+            "eta": stage.eta,
+            "t1": stage.t[0] * 1e3,
+            "d2": stage.d[1] * 1e3,
+            "d2_over_d1": stage.d[1] / stage.d[0],
+            "t2": stage.t[1] * 1e3,
+            "d3": stage.d[2] * 1e3,
+            "d3_over_d2": stage.d[2] / stage.d[1],
+            "t3": stage.t[2] * 1e3,
+        }
+        for attr, value in expected.items():
+            text = s.stageTable.item(row(attr), c).text()
+            if not math.isfinite(value):
+                # Stage "I" (fused fiber) has no jacket bore / cane OD:
+                # the engine reports NaN and the table renders "--".
+                assert text == "--", (stage_name, attr)
+                continue
+            assert text != "--", (stage_name, attr)
+            assert float(text) == pytest.approx(value, rel=1e-5), (
+                stage_name,
+                attr,
+            )
+    # The ID_c row renders zeta in mm for every stage.
+    for c, stage_name in enumerate(("E", "F", "G", "H", "I"), start=1):
+        assert float(s.stageTable.item(row("zeta"), c).text()) == (
+            pytest.approx(res.stages[stage_name].zeta * 1e3, rel=1e-6)
+        )
 
 
 def test_scaling_tab_back_calc_recovers_preset(qapp) -> None:
