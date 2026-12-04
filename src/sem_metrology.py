@@ -15,6 +15,9 @@ Components
   ring bores d_i, ring ODs Delta_i, walls t_i) with sub-pixel edges.
 * 1-D sub-pixel wall caliper (strip-averaged, Gaussian-derivative
   edge localization with parabolic refinement).
+* Polygonal cane metrology: annotation-overlay stripping, OD/ID
+  localisation and per-capillary bore/wall polygon extraction
+  (:func:`estimate_cane_polygons`).
 
 Image loading supports uncompressed 8/16-bit baseline TIFF via a
 pure-struct decoder, falls back to Pillow, then to ``QImage``.
@@ -26,28 +29,51 @@ import enum
 import math
 import re
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, gaussian_filter1d, map_coordinates
+from scipy.ndimage import (
+    binary_dilation,
+    binary_fill_holes,
+    distance_transform_edt,
+    gaussian_filter,
+    gaussian_filter1d,
+    map_coordinates,
+)
+from scipy.ndimage import (
+    label as ndi_label,
+)
 
 __all__ = [
+    "CapillaryPolygonPair",
     "CrossSectionEstimate",
     "MeasuredCircle",
+    "MeasuredPolygon",
     "Polarity",
     "ScaleCalibration",
     "WallProfile",
+    "calibrate_from_known_od",
     "calibrate_from_scale_bar",
+    "clean_annotation_overlays",
     "detect_sem_banner_row",
+    "estimate_cane_cross_section",
+    "estimate_cane_polygons",
     "estimate_cross_section",
     "extract_tiff_pixel_size",
     "fit_circle_3pt",
     "fit_circle_robust",
     "fit_circle_taubin",
+    "inscribed_core_circle",
     "load_microscope_image",
+    "load_microscope_rgb",
     "measure_wall_profile_subpixel",
     "normalize_sem_image",
+    "polygon_area",
+    "polygon_equivalent_metrics",
+    "simplify_polygon_rdp",
 ]
 
 
@@ -81,7 +107,7 @@ class ScaleCalibration:
 class MeasuredCircle:
     """One fitted circle, in full-image pixel coordinates."""
 
-    kind: str  # "od" | "zeta" | "ring_outer" | "ring_bore"
+    kind: str  # "od" | "zeta" | "core" | "ring_outer" | "ring_bore"
     ring: int  # 0 for od/zeta, 1-based ring index otherwise
     azimuth: int  # tube index k for ring circles, 0 otherwise
     xc: float
@@ -98,6 +124,44 @@ class WallProfile:
     derivative: np.ndarray
     edge_positions: tuple[float, float]  # rising / falling edge (px)
     thickness_px: float | None  # None when no wall was resolved
+
+
+PolyKind = Literal["cap_inner", "cap_outer"]
+
+
+@dataclass(frozen=True)
+class MeasuredPolygon:
+    """One measured capillary polygon, in full-image pixel coords.
+
+    ``vertices`` is ``(N, 2)`` (x, y), ordered by angle around the
+    capillary centre; ``ring`` is the 1-based nested-ring index and
+    ``index`` the azimuthal tube index within that ring.
+    """
+
+    kind: PolyKind
+    ring: int
+    index: int
+    vertices: np.ndarray
+
+
+@dataclass(frozen=True)
+class CapillaryPolygonPair:
+    """Bore (inner) and outer polygons of one capillary.
+
+    ``d_eq_px`` / ``delta_eq_px`` are the area-equivalent circular
+    diameters of the inner / outer polygon and ``t_eq_px`` the
+    equivalent wall thickness ``0.5 * (delta_eq - d_eq)``.
+    """
+
+    ring: int
+    index: int
+    inner: MeasuredPolygon
+    outer: MeasuredPolygon
+    area_in_px2: float
+    area_out_px2: float
+    d_eq_px: float
+    delta_eq_px: float
+    t_eq_px: float
 
 
 @dataclass(frozen=True)
@@ -118,6 +182,9 @@ class CrossSectionEstimate:
     ring_bore_px: tuple[float, ...] = ()
     ring_wall_px: tuple[float, ...] = ()
     circles: tuple[MeasuredCircle, ...] = ()
+    id_px: float = math.nan
+    polygons: tuple[MeasuredPolygon, ...] = ()
+    capillary_pairs: tuple[CapillaryPolygonPair, ...] = ()
     warnings: tuple[str, ...] = ()
 
 
@@ -409,6 +476,27 @@ def calibrate_from_scale_bar(
     return float(length_m) / n
 
 
+def calibrate_from_known_od(
+    od_px: float,
+    od_mm: float,
+) -> ScaleCalibration:
+    """Pixel size from a known physical outer diameter.
+
+    ``od_px`` is the measured OD diameter in pixels and ``od_mm``
+    the known physical diameter in millimetres, so that
+    ``pixel_size_m = od_mm * 1e-3 / od_px``.
+    """
+    if od_px <= 0.0:
+        raise ValueError("od_px must be positive")
+    if od_mm <= 0.0:
+        raise ValueError("od_mm must be positive")
+    return ScaleCalibration(
+        float(od_mm) * 1e-3 / float(od_px),
+        "known_od",
+        f"OD {od_mm:g} mm = {od_px:.1f} px",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Image loading (struct TIFF -> Pillow -> QImage)
 # ---------------------------------------------------------------------------
@@ -546,6 +634,73 @@ def load_microscope_image(path: str | Path) -> np.ndarray:
     arr = np.frombuffer(raw, dtype=np.uint8).reshape(img8.height(), bpl)
     out = arr[:, : img8.width()].astype(np.float64) / 255.0
     return np.ascontiguousarray(out)
+
+
+def load_microscope_rgb(path: str | Path) -> np.ndarray:
+    """RGB image as ``(H, W, 3)`` float array in [0, 1]."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"no such image file: {p}")
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(p) as im:
+            return np.asarray(im.convert("RGB"), dtype=np.float64) / 255.0
+    except ImportError:
+        pass
+    except Exception:  # noqa: BLE001 - fall through to QImage
+        pass
+    from PySide6.QtGui import QImage
+
+    img = QImage(str(p))
+    if img.isNull():
+        raise ValueError(f"cannot decode image: {p}")
+    img8 = img.convertToFormat(QImage.Format.Format_RGB888)
+    bpl = img8.bytesPerLine()
+    raw = bytes(img8.constBits())[: img8.height() * bpl]
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(img8.height(), bpl)
+    out = (
+        arr[:, : 3 * img8.width()]
+        .reshape(img8.height(), img8.width(), 3)
+        .astype(np.float64)
+        / 255.0
+    )
+    return np.ascontiguousarray(out)
+
+
+def clean_annotation_overlays(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Strip annotation overlays (text, arrows, scale bars) from an
+    RGB micrograph.
+
+    Returns ``(gray, mask)`` where ``gray`` is the cleaned greyscale
+    image (annotation pixels replaced by nearest-neighbour inpainting)
+    and ``mask`` marks the inpainted pixels. Detector: near-white
+    blobs of >= 400 px (dilated 3 px) plus any strongly chromatic
+    pixel (channel max-min difference > 0.12).
+    """
+    im = np.asarray(rgb, dtype=float)
+    if im.ndim != 3 or im.shape[2] < 3:
+        raise ValueError("clean_annotation_overlays expects (H, W, 3) RGB")
+    im = im[:, :, :3]
+    if float(im.max()) > 1.5:
+        im = im / 255.0
+    gray = im.mean(axis=2)
+    chroma = im.max(axis=2) - im.min(axis=2)
+    wb = gray > 0.9
+    lab0, n0 = ndi_label(binary_dilation(wb, np.ones((3, 3))))
+    keep = np.zeros_like(wb)
+    for k in range(1, n0 + 1):
+        comp = lab0 == k
+        if int(comp.sum()) >= 400:
+            keep |= binary_fill_holes(comp)
+    wb = binary_dilation(keep, np.ones((3, 3)))
+    bad = wb | (chroma > 0.12)
+    if not bool(bad.any()):
+        return gray, np.zeros_like(bad)
+    idx = distance_transform_edt(
+        bad, return_distances=False, return_indices=True
+    )
+    return gray[tuple(idx)], bad
 
 
 # ---------------------------------------------------------------------------
@@ -811,9 +966,10 @@ def _edge_points_along(
 
     ``dirs`` is ``(n, 2)`` unit vectors; for each ray the profile is
     laterally averaged over 5 offsets, differentiated, and the
-    argmax (``sign > 0``) or argmin (``sign < 0``) located with a
-    parabolic shift. Rays whose extremum sits on the window boundary
-    or whose slope is weaker than ``min_slope`` are dropped.
+    argmax (``sign > 0``), argmin (``sign < 0``) or strongest
+    ``abs`` extremum (``sign == 0``) located with a parabolic shift.
+    Rays whose extremum sits on the window boundary or whose slope is
+    weaker than ``min_slope`` are dropped.
     """
     dirs = np.asarray(dirs, dtype=float)
     n_s = max(4, int(round((s_hi - s_lo) / ds)) + 1)
@@ -835,7 +991,12 @@ def _edge_points_along(
     )
     prof = vals.reshape(dirs.shape[0], n_s, 5).mean(axis=2)
     deriv = gaussian_filter1d(prof, sigma=0.75 / ds, order=1, axis=1) / ds
-    idx = np.argmax(deriv, axis=1) if sign > 0 else np.argmin(deriv, axis=1)
+    if sign > 0:
+        idx = np.argmax(deriv, axis=1)
+    elif sign < 0:
+        idx = np.argmin(deriv, axis=1)
+    else:
+        idx = np.argmax(np.abs(deriv), axis=1)
     rows = np.arange(dirs.shape[0])
     y0 = deriv[rows, idx]
     ym = deriv[rows, np.maximum(idx - 1, 0)]
@@ -851,6 +1012,115 @@ def _edge_points_along(
         sd = float(s[i]) + float(shift[k]) * ds
         pts.append((origin[0] + sd * dirs[k, 0], origin[1] + sd * dirs[k, 1]))
     return np.asarray(pts, dtype=float).reshape(-1, 2)
+
+
+# ---------------------------------------------------------------------------
+# Polygon geometry (shoelace area, RDP simplification, inscribed circle)
+# ---------------------------------------------------------------------------
+
+
+def polygon_area(vertices: np.ndarray) -> float:
+    """Unsigned shoelace area of a closed polygon ``(N, 2)``."""
+    v = np.asarray(vertices, dtype=float).reshape(-1, 2)
+    if v.shape[0] < 3:
+        return 0.0
+    x = v[:, 0]
+    y = v[:, 1]
+    cross = np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))
+    return float(0.5 * abs(cross))
+
+
+def polygon_equivalent_metrics(
+    inner: np.ndarray,
+    outer: np.ndarray,
+) -> tuple[float, float, float, float, float]:
+    """Area-equivalent metrics of a bore/wall polygon pair.
+
+    Returns ``(area_in, area_out, d_eq, delta_eq, t_eq)`` in pixels:
+    ``d_eq = sqrt(4 A_in / pi)`` is the bore-equivalent diameter,
+    ``delta_eq = sqrt(4 A_out / pi)`` the outer-equivalent diameter
+    and ``t_eq = 0.5 * (delta_eq - d_eq)`` the equivalent wall
+    thickness.
+    """
+    a_in = polygon_area(inner)
+    a_out = polygon_area(outer)
+    d_eq = math.sqrt(4.0 * a_in / math.pi)
+    delta_eq = math.sqrt(4.0 * a_out / math.pi)
+    return a_in, a_out, d_eq, delta_eq, 0.5 * (delta_eq - d_eq)
+
+
+def _rdp(points: np.ndarray, eps: float) -> np.ndarray:
+    """Recursive Ramer-Douglas-Peucker on an open polyline (N, 2)."""
+    if points.shape[0] < 3:
+        return points
+    p0 = points[0]
+    p1 = points[-1]
+    seg = p1 - p0
+    rel = points - p0
+    seg_len = float(math.hypot(seg[0], seg[1]))
+    if seg_len < 1e-12:
+        dist = np.hypot(rel[:, 0], rel[:, 1])
+    else:
+        dist = np.abs(seg[0] * rel[:, 1] - seg[1] * rel[:, 0]) / seg_len
+    i = int(np.argmax(dist))
+    if dist[i] <= eps:
+        return np.stack([p0, p1])
+    left = _rdp(points[: i + 1], eps)
+    right = _rdp(points[i:], eps)
+    return np.concatenate([left[:-1], right])
+
+
+def simplify_polygon_rdp(
+    vertices: np.ndarray,
+    epsilon: float = 1.5,
+    closed: bool = True,
+) -> np.ndarray:
+    """Simplify a polygon with Ramer-Douglas-Peucker.
+
+    For closed polygons the anchor is the vertex farthest from the
+    centroid; the ring is rolled so the anchor comes first (no
+    seam-duplicate vertex is introduced). ``epsilon`` is the maximum
+    deviation in pixels.
+    """
+    v = np.asarray(vertices, dtype=float).reshape(-1, 2)
+    if v.shape[0] < 3 or epsilon <= 0.0:
+        return v.copy()
+    if not closed:
+        return _rdp(v, float(epsilon)).copy()
+    cen = v.mean(axis=0)
+    anchor = int(np.argmax(np.hypot(v[:, 0] - cen[0], v[:, 1] - cen[1])))
+    rolled = np.roll(v, -anchor, axis=0)
+    return _rdp(rolled, float(epsilon)).copy()
+
+
+def inscribed_core_circle(
+    center: tuple[float, float],
+    outer_polygons: Sequence[np.ndarray],
+) -> float:
+    """Radius of the largest circle at ``center`` inside every polygon.
+
+    The distance is point-to-segment over all polygon edges
+    (vectorised). Returns ``math.inf`` when no polygon is given.
+    """
+    cx, cy = float(center[0]), float(center[1])
+    r_min = math.inf
+    for poly in outer_polygons:
+        v = np.asarray(poly, dtype=float).reshape(-1, 2)
+        if v.shape[0] < 2:
+            continue
+        a = v
+        b = np.roll(v, -1, axis=0)
+        ex = b[:, 0] - a[:, 0]
+        ey = b[:, 1] - a[:, 1]
+        seg2 = ex * ex + ey * ey
+        fx = cx - a[:, 0]
+        fy = cy - a[:, 1]
+        denom = np.where(seg2 > 0.0, seg2, 1.0)
+        t = np.clip((fx * ex + fy * ey) / denom, 0.0, 1.0)
+        dx = fx - t * ex
+        dy = fy - t * ey
+        r_min = min(r_min, float(np.min(np.hypot(dx, dy))))
+    return r_min
 
 
 # ---------------------------------------------------------------------------
@@ -1290,3 +1560,445 @@ def estimate_cross_section(
         circles=tuple(circles),
         warnings=tuple(warnings),
     )
+
+
+# ---------------------------------------------------------------------------
+# Cane polygon metrology (annotation-aware)
+# ---------------------------------------------------------------------------
+
+
+def _coverage_profile(
+    gx: np.ndarray,
+    gy: np.ndarray,
+    cx: float,
+    cy: float,
+    radii: np.ndarray,
+    ct: np.ndarray,
+    st: np.ndarray,
+    thr: float,
+) -> np.ndarray:
+    """Fraction of angles with radial gradient magnitude > ``thr``."""
+    x = cx + radii[None, :] * ct[:, None]
+    y = cy + radii[None, :] * st[:, None]
+    coords = [y.ravel(), x.ravel()]
+    rgx = map_coordinates(gx, coords, order=1, mode="nearest")
+    rgy = map_coordinates(gy, coords, order=1, mode="nearest")
+    shape = (ct.size, radii.size)
+    rg = np.abs(
+        rgx.reshape(shape) * ct[:, None] + rgy.reshape(shape) * st[:, None]
+    )
+    return (rg > thr).mean(axis=0)
+
+
+def _find_concentric_center(
+    gray: np.ndarray,
+) -> tuple[float, float, list[tuple[float, float]]]:
+    """Cane centre + radial edge peaks of a cleaned greyscale image.
+
+    Two-stage gradient accumulator: coarse search on a 4x
+    downsampled grid (stride 4, then stride 1 refinement), followed
+    by a full-resolution refinement (stride 4, then stride 1).
+    Returns ``(cx, cy, peaks)`` where each peak is
+    ``(radius, coverage)`` -- local maxima of the angular-coverage
+    profile with coverage > 0.35, sorted by radius.
+    """
+    g = np.asarray(gray, dtype=float)
+    h, w = g.shape
+    if min(h, w) < 128:
+        raise ValueError("image too small for concentric-center search")
+
+    def _search(
+        gx: np.ndarray,
+        gy: np.ndarray,
+        radii: np.ndarray,
+        ct: np.ndarray,
+        st: np.ndarray,
+        thr: float,
+        x_lo: float,
+        x_hi: float,
+        y_lo: float,
+        y_hi: float,
+        step: float,
+    ) -> tuple[float, float, float]:
+        best = (-1.0, -1.0, -1.0)
+        for cy_i in np.arange(y_lo, y_hi + 0.5 * step, step):
+            for cx_i in np.arange(x_lo, x_hi + 0.5 * step, step):
+                cov = _coverage_profile(
+                    gx, gy, cx_i, cy_i, radii, ct, st, thr
+                )
+                score = float(np.max(cov * radii))
+                if score > best[0]:
+                    best = (score, cx_i, cy_i)
+        return best
+
+    # -- stage 1: coarse, 4x downsampled
+    small = gaussian_filter(g, 2.0)[::4, ::4]
+    gs = gaussian_filter(small, 1.0)
+    gx_s = gaussian_filter(gs, 1.0, order=(0, 1))
+    gy_s = gaussian_filter(gs, 1.0, order=(1, 0))
+    sh, sw = gs.shape
+    if sh < 20 or sw < 20:
+        raise ValueError("image too small for concentric-center search")
+    ct_c = np.cos(np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False))
+    st_c = np.sin(np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False))
+    radii_c = np.arange(15.0, 0.45 * min(sh, sw), 2.0)
+    if radii_c.size == 0:
+        raise ValueError("image too small for concentric-center search")
+    _sc, cx_c, cy_c = _search(
+        gx_s, gy_s, radii_c, ct_c, st_c, 0.02,
+        8.0, float(sw - 8.0), 8.0, float(sh - 8.0), 4.0,
+    )
+    _sc, cx_c, cy_c = _search(
+        gx_s, gy_s, radii_c, ct_c, st_c, 0.02,
+        cx_c - 4.0, cx_c + 4.0, cy_c - 4.0, cy_c + 4.0, 1.0,
+    )
+    # -- stage 2: full resolution
+    gs_f = gaussian_filter(g, 2.0)
+    gx_f = gaussian_filter(gs_f, 1.0, order=(0, 1))
+    gy_f = gaussian_filter(gs_f, 1.0, order=(1, 0))
+    ct = np.cos(np.linspace(0.0, 2.0 * math.pi, 240, endpoint=False))
+    st = np.sin(np.linspace(0.0, 2.0 * math.pi, 240, endpoint=False))
+    radii = np.arange(0.10 * min(h, w), 0.45 * min(h, w), 1.0)
+    if radii.size == 0:
+        raise ValueError("image too small for concentric-center search")
+    fx = float(np.clip(4.0 * cx_c, 16.0, w - 16.0))
+    fy = float(np.clip(4.0 * cy_c, 16.0, h - 16.0))
+    _sc, cx_f, cy_f = _search(
+        gx_f, gy_f, radii, ct, st, 0.008,
+        fx - 16.0, fx + 16.0, fy - 16.0, fy + 16.0, 4.0,
+    )
+    _sc, cx_f, cy_f = _search(
+        gx_f, gy_f, radii, ct, st, 0.008,
+        cx_f - 4.0, cx_f + 4.0, cy_f - 4.0, cy_f + 4.0, 1.0,
+    )
+    cov = _coverage_profile(gx_f, gy_f, cx_f, cy_f, radii, ct, st, 0.008)
+    peaks: list[tuple[float, float]] = []
+    for i in range(1, cov.size - 1):
+        if cov[i] > 0.35 and cov[i] >= cov[i - 1] and cov[i] >= cov[i + 1]:
+            peaks.append((float(radii[i]), float(cov[i])))
+    if not peaks:
+        raise ValueError("no concentric circular edges found")
+    peaks.sort()
+    return float(cx_f), float(cy_f), peaks
+
+
+@dataclass(frozen=True)
+class _CapCluster:
+    """One connected capillary-wall component (pixels + robust fit)."""
+
+    xs: np.ndarray
+    ys: np.ndarray
+    cx: float
+    cy: float
+    r: float
+
+
+def _cane_wall_clusters(
+    gray: np.ndarray,
+    center: tuple[float, float],
+    r_id: float,
+) -> list[_CapCluster]:
+    """Connected capillary-wall components inside the cane bore.
+
+    Wall mask: pixels brighter than the adaptive threshold
+    ``0.5 * (p50 + p95)`` of the greyscale distribution inside the
+    cane (``rr < r_id - 6``) -- the midpoint between the silica
+    matrix and the bright wall glass. Components of >= 200 px are
+    robustly circle-fitted and kept when the fitted radius is in
+    ``(0.25, 0.62) r_id`` and its centre lies between ``0.35 r_id``
+    and ``0.85 r_id`` from the cane centre; near-coincident fits
+    (closer than ``0.22 r_id``) are merged and refitted on the
+    pooled pixels.
+    """
+    g = np.asarray(gray, dtype=float)
+    h, w = g.shape
+    cx, cy = float(center[0]), float(center[1])
+    yy, xx = np.mgrid[0:h, 0:w]
+    rr = np.hypot(xx - cx, yy - cy)
+    inside = rr < r_id - 6.0
+    vals = g[inside]
+    if vals.size < 100:
+        return []
+    thr = 0.5 * (
+        float(np.percentile(vals, 50)) + float(np.percentile(vals, 95))
+    )
+    wall = inside & (g > thr)
+    lab, n = ndi_label(wall)
+    clusters: list[_CapCluster] = []
+    for k in range(1, n + 1):
+        ys, xs = np.nonzero(lab == k)
+        if xs.size < 200:
+            continue
+        pts = np.column_stack([xs, ys]).astype(float)
+        try:
+            fx, fy, fr = fit_circle_robust(pts)
+        except Exception:  # noqa: BLE001 - unfittable component
+            continue
+        rho = math.hypot(fx - cx, fy - cy)
+        if not (0.25 * r_id < fr < 0.62 * r_id):
+            continue
+        if not (0.35 * r_id < rho < 0.85 * r_id):
+            continue
+        clusters.append(_CapCluster(xs, ys, fx, fy, fr))
+    groups: list[list[_CapCluster]] = []
+    for c in clusters:
+        for grp in groups:
+            d0 = grp[0]
+            if math.hypot(c.cx - d0.cx, c.cy - d0.cy) < 0.22 * r_id:
+                grp.append(c)
+                break
+        else:
+            groups.append([c])
+    out: list[_CapCluster] = []
+    for grp in groups:
+        xs = np.concatenate([c.xs for c in grp])
+        ys = np.concatenate([c.ys for c in grp])
+        pts = np.column_stack([xs, ys]).astype(float)
+        try:
+            fx, fy, fr = fit_circle_robust(pts)
+        except Exception:  # noqa: BLE001 - keep the seed fit
+            fx, fy, fr = grp[0].cx, grp[0].cy, grp[0].r
+        out.append(_CapCluster(xs, ys, fx, fy, fr))
+    return out
+
+
+def _cap_polygon_vertices(
+    gray: np.ndarray,
+    cap_center: tuple[float, float],
+    wall_xs: np.ndarray,
+    wall_ys: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bore (inner) and outer polygons of one capillary wall.
+
+    The 50%-of-peak contiguous band of the 2-px radial histogram of
+    the wall pixels locates ``r_band_in`` / ``r_band_out``; the bore
+    edge is traced over ``[r_band_in - 9, r_band_in + 9]`` (rising)
+    and the outer edge over ``[r_band_out - 9, r_band_out + 9]``
+    (falling) with 240 rays (lateral averaging half-width 2 px,
+    slope threshold 0.004). Traced points are radial-median filtered
+    (tolerance 6 px), angle-sorted and RDP-simplified (eps 1.5).
+    Returns empty ``(0, 2)`` arrays when fewer than 8 points remain.
+    """
+    g = np.asarray(gray, dtype=float)
+    cx, cy = float(cap_center[0]), float(cap_center[1])
+    rr = np.hypot(
+        np.asarray(wall_xs, dtype=float) - cx,
+        np.asarray(wall_ys, dtype=float) - cy,
+    )
+    empty = np.zeros((0, 2))
+    if rr.size == 0:
+        return empty, empty.copy()
+    lo = max(2.0, float(rr.min()) - 2.0)
+    hi = float(rr.max()) + 2.0
+    bins = np.arange(lo, hi + 2.0, 2.0)
+    if bins.size < 3:
+        return empty, empty.copy()
+    hist, edges = np.histogram(rr, bins=bins)
+    if hist.max() <= 0:
+        return empty, empty.copy()
+    peak = int(np.argmax(hist))
+    thr = 0.5 * float(hist[peak])
+    b_lo = peak
+    while b_lo > 0 and hist[b_lo - 1] >= thr:
+        b_lo -= 1
+    b_hi = peak
+    while b_hi < hist.size - 1 and hist[b_hi + 1] >= thr:
+        b_hi += 1
+    r_band_in = float(edges[b_lo])
+    r_band_out = float(edges[b_hi + 1])
+    angles = np.linspace(0.0, 2.0 * math.pi, 240, endpoint=False)
+    dirs = np.stack([np.cos(angles), np.sin(angles)], axis=1)
+
+    def _clean(pts: np.ndarray) -> np.ndarray:
+        if pts.shape[0] < 8:
+            return np.zeros((0, 2))
+        rad = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
+        med = float(np.median(rad))
+        pts = pts[np.abs(rad - med) <= 6.0]
+        if pts.shape[0] < 8:
+            return np.zeros((0, 2))
+        order = np.argsort(np.arctan2(pts[:, 1] - cy, pts[:, 0] - cx))
+        simp = simplify_polygon_rdp(pts[order], epsilon=1.5)
+        return simp if simp.shape[0] >= 8 else np.zeros((0, 2))
+
+    inner = _clean(
+        _edge_points_along(
+            g,
+            (cx, cy),
+            dirs,
+            r_band_in - 9.0,
+            r_band_in + 9.0,
+            1,
+            half_width=2.0,
+            min_slope=0.004,
+        )
+    )
+    outer = _clean(
+        _edge_points_along(
+            g,
+            (cx, cy),
+            dirs,
+            r_band_out - 9.0,
+            r_band_out + 9.0,
+            -1,
+            half_width=2.0,
+            min_slope=0.004,
+        )
+    )
+    return inner, outer
+
+
+def estimate_cane_polygons(
+    image: str | Path | np.ndarray,
+    od_mm: float | None = None,
+) -> CrossSectionEstimate:
+    """Annotation-aware cane cross-section estimate with polygons.
+
+    ``image`` is an RGB(A) micrograph path or array (0..255 or 0..1
+    values). Pipeline: strip annotation overlays, locate the cane
+    centre with a concentric-circle gradient accumulator, snap the
+    OD / ID circles with sub-pixel edge tracing + robust fits,
+    extract per-capillary bore/wall polygons, and calibrate the
+    pixel size from the known physical cane OD ``od_mm`` (mm) when
+    given. The returned estimate carries ``id_px`` (== ``zeta_px``),
+    ``polygons`` and ``capillary_pairs``.
+    """
+    if isinstance(image, np.ndarray):
+        rgb = np.asarray(image, dtype=float)
+        if rgb.ndim == 2:
+            rgb = np.stack([rgb] * 3, axis=-1)
+        if rgb.ndim != 3 or rgb.shape[2] < 3:
+            raise ValueError("estimate_cane_polygons expects an RGB image")
+        rgb = rgb[:, :, :3]
+        if float(rgb.max()) > 1.5:
+            rgb = rgb / 255.0
+    else:
+        rgb = load_microscope_rgb(image)
+    gray, overlay = clean_annotation_overlays(rgb)
+    warnings: list[str] = []
+    if bool(overlay.any()):
+        warnings.append(f"inpainted {int(overlay.sum())} annotation px")
+
+    cx, cy, peaks = _find_concentric_center(gray)
+    r_od0 = max(r for r, _cov in peaks)
+    gap = max(30.0, 0.15 * r_od0)
+    id_peaks = [(r, cov) for r, cov in peaks if r < r_od0 - gap]
+    if not id_peaks:
+        raise ValueError("no inner circular edge found")
+    r_id0 = max(id_peaks, key=lambda p: p[1])[0]
+
+    th = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
+    dirs = np.stack([np.cos(th), np.sin(th)], axis=1)
+    od_pts = _edge_points_along(
+        gray, (cx, cy), dirs, r_od0 - 25.0, r_od0 + 25.0, 0
+    )
+    if od_pts.shape[0] < 8:
+        raise ValueError("failed to snap the outer-diameter edge")
+    od_xc, od_yc, od_r = fit_circle_robust(od_pts)
+    id_pts = _edge_points_along(
+        gray, (od_xc, od_yc), dirs, r_id0 - 25.0, r_id0 + 25.0, 0
+    )
+    if id_pts.shape[0] < 8:
+        raise ValueError("failed to snap the inner-diameter edge")
+    id_xc, id_yc, id_r = fit_circle_robust(id_pts)
+
+    pixel_size_m: float | None = None
+    if od_mm is not None:
+        pixel_size_m = calibrate_from_known_od(
+            2.0 * od_r, od_mm
+        ).pixel_size_m
+
+    cap_center = (float(od_xc), float(od_yc))
+    clusters = _cane_wall_clusters(gray, cap_center, float(id_r))
+    clusters.sort(
+        key=lambda c: math.atan2(c.cy - cap_center[1], c.cx - cap_center[0])
+    )
+
+    polygons: list[MeasuredPolygon] = []
+    pairs: list[CapillaryPolygonPair] = []
+    for i, cl in enumerate(clusters):
+        inner, outer = _cap_polygon_vertices(
+            gray, (cl.cx, cl.cy), cl.xs, cl.ys
+        )
+        if inner.shape[0] == 0 or outer.shape[0] == 0:
+            warnings.append(f"capillary {i + 1}: polygon extraction failed")
+            continue
+        mp_in = MeasuredPolygon("cap_inner", 1, i, inner)
+        mp_out = MeasuredPolygon("cap_outer", 1, i, outer)
+        a_in, a_out, d_eq, delta_eq, t_eq = polygon_equivalent_metrics(
+            inner, outer
+        )
+        if d_eq <= 0.0 or t_eq <= 0.0:
+            warnings.append(
+                f"capillary {i + 1}: non-positive equivalent metrics"
+            )
+            continue
+        polygons.extend((mp_in, mp_out))
+        pairs.append(
+            CapillaryPolygonPair(
+                ring=1,
+                index=i,
+                inner=mp_in,
+                outer=mp_out,
+                area_in_px2=a_in,
+                area_out_px2=a_out,
+                d_eq_px=d_eq,
+                delta_eq_px=delta_eq,
+                t_eq_px=t_eq,
+            )
+        )
+    if not pairs:
+        warnings.append("no capillary polygons extracted")
+
+    def _ring_mean(vals: list[float]) -> float:
+        return float(np.mean(vals)) if vals else math.nan
+
+    outer_polys = [p.outer.vertices for p in pairs]
+    if outer_polys:
+        r_core = inscribed_core_circle(cap_center, outer_polys)
+        d_core = 2.0 * r_core if math.isfinite(r_core) else math.nan
+    else:
+        d_core = math.nan
+
+    circles: list[MeasuredCircle] = [
+        MeasuredCircle("od", 0, 0, float(od_xc), float(od_yc), float(od_r)),
+        MeasuredCircle("zeta", 0, 0, float(id_xc), float(id_yc), float(id_r)),
+    ]
+    if math.isfinite(d_core):
+        circles.append(
+            MeasuredCircle(
+                "core", 0, 0, float(od_xc), float(od_yc), float(d_core / 2.0)
+            )
+        )
+    theta0 = (
+        math.atan2(
+            clusters[0].cy - cap_center[1], clusters[0].cx - cap_center[0]
+        )
+        if clusters
+        else 0.0
+    )
+    return CrossSectionEstimate(
+        image_size_px=(int(gray.shape[0]), int(gray.shape[1])),
+        pixel_size_m=pixel_size_m,
+        polarity=Polarity.BRIGHT_SILICA,
+        banner_crop_rows=None,
+        center_px=(float(od_xc), float(od_yc)),
+        od_px=float(2.0 * od_r),
+        zeta_px=float(2.0 * id_r),
+        d_core_px=float(d_core),
+        n_cap=len(pairs),
+        theta0_rad=float(theta0),
+        ring_od_px=(_ring_mean([p.delta_eq_px for p in pairs]),),
+        ring_bore_px=(_ring_mean([p.d_eq_px for p in pairs]),),
+        ring_wall_px=(_ring_mean([p.t_eq_px for p in pairs]),),
+        circles=tuple(circles),
+        id_px=float(2.0 * id_r),
+        polygons=tuple(polygons),
+        capillary_pairs=tuple(pairs),
+        warnings=tuple(warnings),
+    )
+
+
+#: Alias of :func:`estimate_cane_polygons` (polygon-based cane
+#: cross-section metrology with annotation-overlay cleaning).
+estimate_cane_cross_section = estimate_cane_polygons

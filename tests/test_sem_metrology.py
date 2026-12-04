@@ -11,25 +11,38 @@ from __future__ import annotations
 
 import math
 import struct
+from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.ndimage import gaussian_filter
 from scipy.special import erf
 
 from src.sem_metrology import (
     Polarity,
     ScaleCalibration,
+    calibrate_from_known_od,
     calibrate_from_scale_bar,
+    clean_annotation_overlays,
     detect_sem_banner_row,
+    estimate_cane_cross_section,
+    estimate_cane_polygons,
     estimate_cross_section,
     extract_tiff_pixel_size,
     fit_circle_3pt,
     fit_circle_robust,
     fit_circle_taubin,
+    inscribed_core_circle,
     load_microscope_image,
+    load_microscope_rgb,
     measure_wall_profile_subpixel,
     normalize_sem_image,
+    polygon_area,
+    polygon_equivalent_metrics,
+    simplify_polygon_rdp,
 )
+
+_REF_DIR = Path(__file__).resolve().parents[1] / "reference"
 
 # ---------------------------------------------------------------------------
 # Minimal baseline TIFF builder (pure struct)
@@ -419,3 +432,203 @@ def test_estimate_no_banner_adds_warning(cane_bright) -> None:
     )
     assert est.banner_crop_rows is None
     assert any("banner" in w for w in est.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Polygon geometry helpers
+# ---------------------------------------------------------------------------
+
+
+def _regular_polygon(n: int, r: float, cx: float, cy: float) -> np.ndarray:
+    th = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    return np.column_stack([cx + r * np.cos(th), cy + r * np.sin(th)])
+
+
+def test_polygon_area_and_equivalent_metrics() -> None:
+    inner = _regular_polygon(64, 50.0, 10.0, -3.0)
+    outer = _regular_polygon(64, 64.0, 10.0, -3.0)
+    assert polygon_area(inner) == pytest.approx(
+        0.5 * 64 * 50.0**2 * math.sin(2 * math.pi / 64), rel=1e-6
+    )
+    a_in, a_out, d_eq, delta_eq, t_eq = polygon_equivalent_metrics(
+        inner, outer
+    )
+    assert a_in == pytest.approx(polygon_area(inner))
+    assert a_out == pytest.approx(polygon_area(outer))
+    assert d_eq == pytest.approx(100.0, rel=2e-3)
+    assert delta_eq == pytest.approx(128.0, rel=2e-3)
+    assert t_eq == pytest.approx(14.0, rel=2e-3)
+    # winding order must not matter
+    r_in = polygon_equivalent_metrics(inner[::-1], outer[::-1])
+    assert r_in == pytest.approx((a_in, a_out, d_eq, delta_eq, t_eq))
+    assert polygon_area(np.zeros((2, 2))) == 0.0
+
+
+def test_simplify_polygon_rdp() -> None:
+    square = np.array(
+        [
+            [0.0, 0.0],
+            [5.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [10.0, 10.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 5.0],
+        ]
+    )
+    simp = simplify_polygon_rdp(square, 1.5)
+    assert 4 <= simp.shape[0] <= 6
+    assert polygon_area(simp) == pytest.approx(100.0)
+    circ = _regular_polygon(240, 30.0, 0.0, 0.0)
+    simp_c = simplify_polygon_rdp(circ, 1.5)
+    assert 8 <= simp_c.shape[0] < 240
+    assert polygon_area(simp_c) == pytest.approx(
+        polygon_area(circ), rel=0.08
+    )
+    line = np.column_stack([np.arange(10.0), 0.5 * np.arange(10.0)])
+    simp_l = simplify_polygon_rdp(line, 0.5, closed=False)
+    assert simp_l.shape == (2, 2)
+    assert simp_l[0, 0] == 0.0 and simp_l[1, 0] == 9.0
+
+
+def test_inscribed_core_circle() -> None:
+    square = np.array(
+        [[10.0, -5.0], [30.0, -5.0], [30.0, 15.0], [10.0, 15.0]]
+    )
+    assert inscribed_core_circle((20.0, 5.0), [square]) == pytest.approx(10.0)
+    triangle = np.array([(-10.0, 0.0), (10.0, 0.0), (0.0, -8.0)])
+    assert inscribed_core_circle((0.0, 20.0), [triangle]) == pytest.approx(
+        20.0
+    )
+    assert inscribed_core_circle((0.0, 0.0), []) == math.inf
+    # min over multiple polygons is taken
+    far = np.array([[100.0, 0.0], [110.0, 0.0], [110.0, 10.0]])
+    assert inscribed_core_circle((0.0, 0.0), [far, square]) == pytest.approx(
+        min(100.0, 10.0)
+    )
+
+
+def test_calibrate_from_known_od() -> None:
+    cal = calibrate_from_known_od(828.0, 2.853393)
+    assert isinstance(cal, ScaleCalibration)
+    assert cal.method == "known_od"
+    assert cal.pixel_size_m == pytest.approx(
+        2.853393e-3 / 828.0, rel=1e-12
+    )
+    with pytest.raises(ValueError):
+        calibrate_from_known_od(0.0, 2.0)
+    with pytest.raises(ValueError):
+        calibrate_from_known_od(100.0, 0.0)
+    with pytest.raises(ValueError):
+        calibrate_from_known_od(-100.0, 2.0)
+
+
+# ---------------------------------------------------------------------------
+# Annotation overlay cleaning
+# ---------------------------------------------------------------------------
+
+
+def test_clean_annotation_overlays() -> None:
+    rng = np.random.default_rng(3)
+    rgb = np.full((120, 160, 3), 0.3)
+    rgb += rng.normal(0.0, 0.01, rgb.shape)
+    rgb[5:12, 5:60] = np.array([0.0, 1.0, 0.0])  # green stroke
+    rgb[40:60, 100:120] = 1.0  # white box
+    rgb[100:110, 20:26] = np.array([0.1, 0.2, 0.9])  # blue mark
+    clean = rgb.copy()
+    clean[5:12, 5:60] = 0.3
+    clean[40:60, 100:120] = 0.3
+    clean[100:110, 20:26] = 0.3
+    gray, mask = clean_annotation_overlays(rgb)
+    assert mask.dtype == bool
+    assert bool(mask.any())
+    assert float(np.mean(np.abs(gray - clean.mean(axis=2)))) < 0.05
+    # no-overlay path returns the plain greyscale, empty mask
+    plain = np.asarray(rgb, dtype=float)
+    plain[5:12, 5:60] = 0.3
+    plain[40:60, 100:120] = 0.3
+    plain[100:110, 20:26] = 0.3
+    gray2, mask2 = clean_annotation_overlays(plain)
+    assert not bool(mask2.any())
+    assert gray2.shape == plain.shape[:2]
+    with pytest.raises(ValueError):
+        clean_annotation_overlays(np.zeros((10, 10)))
+
+
+def test_load_microscope_rgb_missing_file() -> None:
+    with pytest.raises(FileNotFoundError):
+        load_microscope_rgb(_REF_DIR / "definitely_missing_image.png")
+
+
+# ---------------------------------------------------------------------------
+# Cane polygon metrology (synthetic + reference image)
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_cane_rgb(size: int = 560) -> np.ndarray:
+    rng = np.random.default_rng(7)
+    c = size / 2.0
+    yy, xx = np.mgrid[0:size, 0:size]
+    rr = np.hypot(xx - c, yy - c)
+    img = np.zeros((size, size))
+    img[(rr >= 200.0) & (rr <= 245.0)] = 0.55  # jacket annulus
+    for k in range(5):
+        a = 2.0 * math.pi * k / 5.0
+        ccx = c + 105.0 * math.cos(a)
+        ccy = c + 105.0 * math.sin(a)
+        rc = np.hypot(xx - ccx, yy - ccy)
+        img[(rc >= 48.0) & (rc <= 58.0)] = 0.55  # capillary walls
+    img = gaussian_filter(img, 1.0)
+    img += rng.normal(0.0, 0.01, img.shape)
+    rgb = np.clip(img, 0.0, 1.0)[..., None].repeat(3, axis=2)
+    rgb[10:60, 8:12, 1] = 1.0  # green stroke (outside the cane)
+    rgb[20:70, 420:500] = 1.0  # white text box (outside the cane)
+    return rgb
+
+
+def test_estimate_cane_polygons_synthetic() -> None:
+    est = estimate_cane_polygons(_synthetic_cane_rgb(), od_mm=1.8)
+    assert est.n_cap == 5
+    assert len(est.capillary_pairs) == 5
+    assert all(p.d_eq_px > 0.0 for p in est.capillary_pairs)
+    assert all(p.t_eq_px > 0.0 for p in est.capillary_pairs)
+    assert est.od_px == pytest.approx(490.0, rel=0.02)
+    assert est.zeta_px == pytest.approx(400.0, rel=0.02)
+    assert est.id_px == pytest.approx(est.zeta_px, rel=0.0)
+    assert est.d_core_px == pytest.approx(94.0, rel=0.06)
+    assert est.pixel_size_m == pytest.approx(
+        1.8e-3 / 490.0, rel=0.01
+    )
+    assert est.ring_bore_px[0] == pytest.approx(96.0, rel=0.05)
+    assert est.ring_od_px[0] == pytest.approx(116.0, rel=0.05)
+    assert len(est.polygons) == 10
+    assert {p.kind for p in est.polygons} == {"cap_inner", "cap_outer"}
+    assert {c.kind for c in est.circles} == {"od", "zeta", "core"}
+    assert any("inpainted" in w for w in est.warnings)
+    assert est.polarity is Polarity.BRIGHT_SILICA
+    assert est.banner_crop_rows is None
+    # ring assignment of the measured polygons
+    assert all(p.ring == 1 for p in est.polygons)
+    assert sorted(p.index for p in est.polygons) == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+
+
+def test_estimate_cane_polygons_reference_image() -> None:
+    img = _REF_DIR / "cane_image.png"
+    if not img.is_file():
+        pytest.skip("reference/cane_image.png not available")
+    est = estimate_cane_polygons(img, od_mm=2.853393)
+    assert est.n_cap == 5
+    assert len(est.capillary_pairs) == 5
+    assert all(p.d_eq_px > 0.0 for p in est.capillary_pairs)
+    assert all(p.t_eq_px > 0.0 for p in est.capillary_pairs)
+    px = est.pixel_size_m
+    assert px is not None
+    assert est.zeta_px * px == pytest.approx(2.1758e-3, rel=0.03)
+    assert est.d_core_px * px == pytest.approx(1.0030e-3, rel=0.04)
+    assert est.od_px == pytest.approx(828.0, rel=0.02)
+    assert any("inpainted" in w for w in est.warnings)
+
+
+def test_estimate_cane_cross_section_alias() -> None:
+    assert estimate_cane_cross_section is estimate_cane_polygons
