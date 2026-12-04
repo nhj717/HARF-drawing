@@ -101,21 +101,21 @@ _UM_SCALE = 1e-6
 _STAGE_COLS = ("E", "F", "G", "H", "I")
 # Clear two-line stage-table headers (E-I) with per-column tooltips.
 _STAGE_HEADERS: tuple[str, ...] = (
-    "E: Cane\n(As Built)",
-    "F: Drawn\n(÷ S_c)",
-    "G: ID Exp.\n(× S_ie)",
-    "H: Cap. Exp.\n(× S_ce)",
-    "I: Final\nFiber",
+    "E: Cane\n[mm]",
+    "F: Drawn\n(÷ S_c) [mm]",
+    "G: ID Exp.\n(× S_ie) [mm]",
+    "H: Cap. Exp.\n(× S_ce) [mm]",
+    "I: Final Fiber\n[µm]",
 )
 _STAGE_HEADER_TOOLTIPS: tuple[str, ...] = (
-    "Stage E — the cane as built: rings mounted inside the jacket bore.",
+    "Stage E — starting cane geometry inside the jacket bore [mm].",
     "Stage F — the whole cane drawn down by the factor S_c "
-    "(every diameter divided by S_c).",
+    "(every diameter divided by S_c) [mm].",
     "Stage G — ring-1 bore inflated / elongated by S_ie "
-    "(envelope multiplied by S_ie).",
+    "(envelope multiplied by S_ie) [mm].",
     "Stage H — every capillary expanded by its factor S_ce,i "
-    "(bores multiplied by S_ce).",
-    "Stage I — the final fiber geometry (desired or achieved).",
+    "(bores multiplied by S_ce) [mm].",
+    "Stage I — the final fiber geometry (desired or achieved) [µm].",
 )
 
 STAGE_ROWS: tuple[tuple[str, str], ...] = (
@@ -817,7 +817,7 @@ class ScalingTab(QWidget):
             if backcalc
             else "Desired fiber (stage I, optional) [µm]"
         )
-        self.tableBox.setTitle("Stages E → I [mm]")
+        self.tableBox.setTitle("Stages E → I")
 
     # -- slots ---------------------------------------------------------------
     def _on_mode(self, mode: str) -> None:
@@ -1133,13 +1133,14 @@ class ScalingTab(QWidget):
         self._update_canvases(result)
 
     def _render_table(self, result: ScalingResult) -> None:
-        inv = 1000.0
+        # Fixed per-column units: stages E-H lengths in mm, stage I
+        # (fiber) lengths in µm; dimensionless ratios stay unscaled.
         for r, (_label, attr) in enumerate(STAGE_ROWS):
             is_length = attr in _LENGTH_ATTRS
             for c, name in enumerate(_STAGE_COLS, start=1):
                 number = _stage_row_value(result.stages[name], attr)
                 if is_length:
-                    number *= inv
+                    number *= 1e6 if name == "I" else 1e3
                 text = _cs_number(number)
                 item = self.stageTable.item(r, c)
                 if item is None:

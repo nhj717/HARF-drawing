@@ -1447,22 +1447,24 @@ def test_scaling_stage_table_parameter_order_and_nested_rings(
     assert len(res.stages["E"].d) == 3
     for c, stage_name in enumerate(("E", "F", "G", "H", "I"), start=1):
         stage = res.stages[stage_name]
+        # Stages E-H render lengths in mm; stage I (fiber) in µm.
+        scale = 1e6 if stage_name == "I" else 1e3
         expected = {
-            "OD_j": stage.OD_j * 1e3,
-            "ID_j": stage.ID_j * 1e3,
-            "OD_cane": stage.OD_cane * 1e3,
-            "zeta": stage.zeta * 1e3,
-            "D_core": stage.D_core * 1e3,
-            "delta": stage.delta * 1e3,
-            "d1": stage.d[0] * 1e3,
+            "OD_j": stage.OD_j * scale,
+            "ID_j": stage.ID_j * scale,
+            "OD_cane": stage.OD_cane * scale,
+            "zeta": stage.zeta * scale,
+            "D_core": stage.D_core * scale,
+            "delta": stage.delta * scale,
+            "d1": stage.d[0] * scale,
             "eta": stage.eta,
-            "t1": stage.t[0] * 1e3,
-            "d2": stage.d[1] * 1e3,
+            "t1": stage.t[0] * scale,
+            "d2": stage.d[1] * scale,
             "d2_over_d1": stage.d[1] / stage.d[0],
-            "t2": stage.t[1] * 1e3,
-            "d3": stage.d[2] * 1e3,
+            "t2": stage.t[1] * scale,
+            "d3": stage.d[2] * scale,
             "d3_over_d2": stage.d[2] / stage.d[1],
-            "t3": stage.t[2] * 1e3,
+            "t3": stage.t[2] * scale,
         }
         for attr, value in expected.items():
             text = s.stageTable.item(row(attr), c).text()
@@ -1476,10 +1478,11 @@ def test_scaling_stage_table_parameter_order_and_nested_rings(
                 stage_name,
                 attr,
             )
-    # The ID_c row renders zeta in mm for every stage.
+    # The ID_c row renders zeta in mm for E-H and in µm for stage I.
     for c, stage_name in enumerate(("E", "F", "G", "H", "I"), start=1):
+        scale = 1e6 if stage_name == "I" else 1e3
         assert float(s.stageTable.item(row("zeta"), c).text()) == (
-            pytest.approx(res.stages[stage_name].zeta * 1e3, rel=1e-6)
+            pytest.approx(res.stages[stage_name].zeta * scale, rel=1e-6)
         )
 
 
@@ -2409,7 +2412,19 @@ def test_scaling_tab_simplified_controls_and_fixed_units(qapp) -> None:
     assert s.caneBox.title() == "Cane (stage E) [mm]"
     assert s.jacketBox.title() == "Jacket [mm]"
     assert s.fiberBox.title() == "Desired fiber (stage I, optional) [µm]"
-    assert s.tableBox.title() == "Stages E → I [mm]"
+    assert s.tableBox.title() == "Stages E → I"
+    # Stage headers: units per column, no "as built" anywhere.
+    for col in range(1, 6):
+        item = s.stageTable.horizontalHeaderItem(col)
+        assert item is not None
+        header = item.text()
+        tip = item.toolTip().lower()
+        assert "as built" not in header.lower()
+        assert "as built" not in tip
+        if col <= 4:  # stages E-H
+            assert "[mm]" in header
+        else:  # stage I
+            assert "[µm]" in header
     # Startup defaults: valid finite stages E-I, OD_f ~ 260 µm.
     assert s._result is not None
     assert s._result.feasibility.all_ok
