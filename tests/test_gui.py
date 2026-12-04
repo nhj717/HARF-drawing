@@ -1538,14 +1538,13 @@ def test_scaling_ui_state_round_trip(qapp, tmp_path) -> None:
 
 
 def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
-    """Forward-mode Cane & Stack state (preset, edits, sliders, Stage-1
-    stack) survives a close / reopen round trip without preset clobber."""
+    """Forward-mode Cane & Stack state (edits, sliders, Stage-1
+    stack) survives a close / reopen round trip without clobber."""
     cfg = tmp_path / "fwd.json"
     win = MainWindow(config_path=cfg)
     s = win.scaling_tab
-    s.presetCombo.setCurrentIndex(2)
-    # Custom edits on top of the preset: the restored preset index must
-    # NOT re-run _on_preset and overwrite them on the next startup.
+    # Custom edits on top of the startup defaults: with the preset
+    # combo gone, the restored values must survive verbatim.
     s.nestedSpinBox.setValue(2)
     s.ncapSpinBox.setValue(7)
     s.couplingCombo.setCurrentText("Legacy Excel")
@@ -1553,7 +1552,6 @@ def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
     s.sieEdit.setText("1.65")
     s.sjEdit.setText("41.5")
     s.sceEdits[0].setText("2.35")
-    s.stackSpecCombo.setCurrentText("S_stack")
     s.stackParamEdit.setText("2.7")
     s.sieStEdit.setText("1.62")
     s.scestEdits[0].setText("1.9")
@@ -1562,26 +1560,26 @@ def test_scaling_persistence_round_trip_forward(qapp, tmp_path) -> None:
     assert not hasattr(s, "stackResultLabel")
     assert "Direction: Cane → Stack" in s.caneStackMetaLabel.text()
     before = s.collect_state()
+    assert "s_stack" in before
+    for legacy in ("preset", "unit", "stack_spec", "stack_param"):
+        assert legacy not in before
     win.close()
 
     win2 = MainWindow(config_path=cfg)
     t = win2.scaling_tab
-    assert t.presetCombo.currentIndex() == 2
     assert t.modeCombo.currentText() == MODE_FORWARD
-    assert t.unitCombo.currentText() == "mm"
     assert t.couplingCombo.currentText() == "Legacy Excel"
     assert t.nestedSpinBox.value() == 2
     assert t.ncapSpinBox.value() == 7
     # Every persisted field is restored verbatim (edits, sliders,
-    # stack params, flags, preset index, stack_computed).
+    # stack params, flags, s_stack, stack_computed).
     assert t.collect_state() == before
     # Paired sliders follow the restored factor edits.
     assert t.sjSlider.value() == 415
     assert t.sieSlider.value() == 165
     assert t.sceSliders[0].value() == 235
-    # Preset restore must not clobber the custom edits.
-    preset = get_scaling_presets()[2]
-    assert read_double(t.odcEdit) != pytest.approx(preset.cane.OD_c * 1e3)
+    # Startup defaults must not clobber the custom edits.
+    assert read_double(t.odcEdit) == pytest.approx(3.71, rel=1e-9)
     # Stage-1 stack readout recomputed (non-placeholder).
     assert t._stack is not None
     assert "Direction: Cane → Stack" in t.caneStackMetaLabel.text()
@@ -1627,26 +1625,24 @@ def test_scaling_stack_render_all_nested_capillaries(qapp) -> None:
 
 
 def test_scaling_persistence_round_trip_backcalc(qapp, tmp_path) -> None:
-    """Back-calc (µm, nested=2) state round-trips through a config."""
+    """Back-calc (nested=2) state round-trips through a config."""
     cfg = tmp_path / "back.json"
     win = MainWindow(config_path=cfg)
     s = win.scaling_tab
-    s.presetCombo.setCurrentIndex(1)
     s.modeCombo.setCurrentText(MODE_BACKCALC)
-    s.unitCombo.setCurrentText("µm")
     s.nestedSpinBox.setValue(2)
     s.ncapSpinBox.setValue(6)
-    # Preset-0-like target fiber / jacket / OD_c (proven feasible),
-    # expressed in µm with small custom tweaks.
+    # Preset-0-like target fiber (µm) / jacket / OD_c (mm), proven
+    # feasible, with small custom tweaks.
     s.dfEdit.setText("262")
     s.dcorefEdit.setText("41")
     s.dfEdits[0].setText("26.5")
     s.tfEdits[0].setText("0.31")
     s.dfEdits[1].setText("13.2")
     s.tfEdits[1].setText("0.21")
-    s.odjEdit.setText("10000")
-    s.idjEdit.setText("4000")
-    s.odcEdit.setText("3800")
+    s.odjEdit.setText("10.0")
+    s.idjEdit.setText("4.0")
+    s.odcEdit.setText("3.8")
     s.sieEdit.setText("1.55")
     s.sceEdits[0].setText("2.45")
     s.sceEdits[1].setText("1.95")
@@ -1659,9 +1655,7 @@ def test_scaling_persistence_round_trip_backcalc(qapp, tmp_path) -> None:
     win2 = MainWindow(config_path=cfg)
     t = win2.scaling_tab
     assert t.modeCombo.currentText() == MODE_BACKCALC
-    assert t.unitCombo.currentText() == "µm"
     assert t.nestedSpinBox.value() == 2
-    assert t.presetCombo.currentIndex() == 1
     # Back-calc deterministically re-solves the same cane from the
     # restored fiber/jacket/OD_c, so the full state must match.
     assert t.collect_state() == before
@@ -1722,27 +1716,62 @@ def test_scaling_autosave_debounce(qapp, tmp_path) -> None:
     win2.close()
 
 
-def test_scaling_legacy_config_without_preset_keys(qapp, tmp_path) -> None:
-    """Legacy configs lacking preset / stack_computed keys load cleanly."""
+def test_scaling_legacy_config_migration(qapp, tmp_path) -> None:
+    """Legacy global-unit / preset / stack-spec keys load cleanly.
+
+    * A legacy ``"unit": "µm"`` state (cane / jacket in µm) migrates
+      into the fixed mm cane / jacket edits.
+    * A legacy ``"unit": "mm"`` state (fiber in mm) migrates into the
+      fixed µm fiber edits.
+    * ``"preset"`` is ignored; ``"stack_param"`` is honoured only when
+      the legacy spec was ``"S_stack"`` (or unset).
+    """
     cfg = tmp_path / "legacy.json"
     win = MainWindow(config_path=cfg)
-    win.scaling_tab.sieEdit.setText("1.71")
+    s = win.scaling_tab
+    df_default = read_double(s.dfEdit)
+    assert df_default == pytest.approx(260.0, abs=1.0)  # µm defaults
+    s.sieEdit.setText("1.71")
     win.close()
     payload = json.loads(cfg.read_text())
-    del payload["ui_state"]["scaling"]["preset"]
-    del payload["ui_state"]["scaling"]["stack_computed"]
-    cfg.write_text(json.dumps(payload))
+    scaling = payload["ui_state"]["scaling"]
+    del scaling["stack_computed"]
+    del scaling["s_stack"]
+    scaling["preset"] = 2
+    scaling["stack_spec"] = "ID_stack"
+    scaling["stack_param"] = "3.1"
 
+    # Legacy µm state: cane / jacket edits scale by 1e-3 into mm.
+    scaling["unit"] = "µm"
+    cfg.write_text(json.dumps(payload))
     win2 = MainWindow(config_path=cfg)
     t = win2.scaling_tab
     assert t.sieEdit.text() == "1.71"
-    assert t.presetCombo.currentIndex() == 0
+    assert read_double(t.odcEdit) == pytest.approx(0.0038, rel=1e-6)
+    assert read_double(t.odjEdit) == pytest.approx(0.01, rel=1e-6)
+    # Fiber edits were already µm in the legacy state: untouched.
+    assert read_double(t.dfEdit) == pytest.approx(df_default, rel=1e-6)
+    # An ID_stack spec never maps onto S_stack: the default 2.5 stays.
+    assert read_double(t.stackParamEdit) == pytest.approx(2.5, rel=1e-9)
     assert t._stack is None
     assert not hasattr(t, "stackResultLabel")
     # Unpopulated table: placeholder meta label and "--" cells.
     assert "populate" in t.caneStackMetaLabel.text()
     assert t.caneStackTable.item(0, 1).text() == "--"
     win2.close()
+
+    # Legacy mm state: fiber edits scale by 1e3 into µm; an S_stack
+    # spec lets the legacy stack_param through verbatim.
+    scaling["unit"] = "mm"
+    scaling["df"] = "0.3"
+    scaling["stack_spec"] = "S_stack"
+    cfg.write_text(json.dumps(payload))
+    win3 = MainWindow(config_path=cfg)
+    t3 = win3.scaling_tab
+    assert read_double(t3.dfEdit) == pytest.approx(300.0, rel=1e-6)
+    assert read_double(t3.odcEdit) == pytest.approx(3.8, rel=1e-6)
+    assert read_double(t3.stackParamEdit) == pytest.approx(3.1, rel=1e-9)
+    win3.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1769,7 +1798,11 @@ def test_tab_bar_never_elides(qapp, window) -> None:
 
 
 def test_scaling_tab_sem_import_buttons(qapp, monkeypatch) -> None:
-    """SEM import buttons open a file dialog; cancel leaves state alone."""
+    """The cane SEM import button opens a file dialog; cancel is a no-op.
+
+    The fiber SEM import button was removed with the unit/preset
+    simplification: only the cane button remains.
+    """
     win = MainWindow()
     s = win.scaling_tab
     before = s.odcEdit.text()
@@ -1778,8 +1811,9 @@ def test_scaling_tab_sem_import_buttons(qapp, monkeypatch) -> None:
         "getOpenFileName",
         staticmethod(lambda *a, **k: ("", "")),
     )
+    assert hasattr(s, "importCaneSemButton")
+    assert not hasattr(s, "importFiberSemButton")
     s.importCaneSemButton.click()
-    s.importFiberSemButton.click()
     assert not s.statusLabel.text().startswith("Scaling error")
     assert s.odcEdit.text() == before
     win.close()
@@ -1857,7 +1891,6 @@ def test_scaling_tab_apply_sem_payload_selective(qapp) -> None:
     """A wall-only payload touches only the matching thickness edits."""
     win = MainWindow()
     s = win.scaling_tab
-    s.unitCombo.setCurrentText("mm")
     s.odcEdit.setText("3.8")
     s.dcorecEdit.setText("1.4")
     for i, (d, t) in enumerate(
@@ -1876,7 +1909,7 @@ def test_scaling_tab_apply_sem_payload_selective(qapp) -> None:
     assert read_double(s.dcEdits[0]) == pytest.approx(0.085, rel=1e-9)
     assert read_double(s.dcEdits[1]) == pytest.approx(0.22, rel=1e-9)
 
-    s.unitCombo.setCurrentText("µm")
+    # Target fiber edits are fixed in µm.
     s.dfEdit.setText("125")
     s.dcorefEdit.setText("35")
     for edit, value in zip(s.dfEdits, ("0.3", "0.2", "0.15"), strict=True):
@@ -1971,12 +2004,8 @@ def test_scaling_factor_slider_sync(qapp) -> None:
     """Slider <-> edit sync, live recompute, no out-of-range clobber."""
     win = MainWindow()
     s = win.scaling_tab
-    # Init / preset-0 load: S_j always displays exactly 2 decimals.
+    # Startup defaults load S_j with exactly 2 decimals.
     assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
-    # Every preset formats S_j with exactly 2 decimals.
-    for i in range(s.presetCombo.count()):
-        s.presetCombo.setCurrentIndex(i)
-        assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
     # Slider -> edit (S_j formats with 2 decimals, others with 2).
     s.sjSlider.setValue(410)
     assert s.sjEdit.text() == "41.00"
@@ -2108,18 +2137,15 @@ def _assert_scaled_axes(view, unit: str, r_outer_m: float) -> None:
 
 
 def test_scaling_tab_canvas_axis_scales(qapp) -> None:
-    """Cane / fiber schematics carry unit-accurate axis scales."""
+    """Cane / fiber schematics carry unit-accurate axis scales.
+
+    Fixed per-section units: the cane schematic renders in mm, the
+    final-fiber schematic in µm.
+    """
     win = MainWindow()
     s = win.scaling_tab
     assert s._result is not None
     _assert_scaled_axes(s.caneCanvas, "mm", s._result.stages["E"].OD_j)
-    _assert_scaled_axes(s.fiberCanvas, "mm", s._result.stages["I"].OD_j)
-    # Switching the global unit toggle redraws both canvases in µm
-    # (geometry, ticks and labels) instead of stale mm content.
-    s.unitCombo.setCurrentText("µm")
-    qapp.processEvents()
-    assert s._result is not None
-    _assert_scaled_axes(s.caneCanvas, "µm", s._result.stages["E"].OD_j)
     _assert_scaled_axes(s.fiberCanvas, "µm", s._result.stages["I"].OD_j)
     win.close()
 
@@ -2174,25 +2200,22 @@ def test_scaling_tab_canvas_labels_never_clip(qapp) -> None:
     logger = logging.getLogger("matplotlib.font_manager")
     logger.addHandler(handler)
     try:
-        for unit in ("mm", "µm"):
-            if s.unitCombo.currentText() != unit:
-                s.unitCombo.setCurrentText(unit)
+        assert s._result is not None
+        # Fixed per-section units: cane canvas in mm, fiber in µm.
+        for view, unit in ((s.caneCanvas, "mm"), (s.fiberCanvas, "µm")):
+            # Both the live 1280x800 canvas size and the tab's
+            # enlarged 420 px diagram size, at the canvas dpi=100.
+            for width, height in ((442, 420), (560, 460)):
+                view.canvas.resize(width, height)
+                view.figure.set_size_inches(width / 100, height / 100)
                 qapp.processEvents()
-            assert s._result is not None
-            for view in (s.caneCanvas, s.fiberCanvas):
-                # Both the live 1280x800 canvas size and the tab's
-                # enlarged 420 px diagram size, at the canvas dpi=100.
-                for width, height in ((442, 420), (560, 460)):
-                    view.canvas.resize(width, height)
-                    view.figure.set_size_inches(width / 100, height / 100)
-                    qapp.processEvents()
-                    artists = list(_canvas_label_bboxes(view))
-                    assert len(artists) > 5, "missing tick labels"
-                    for name, bbox in artists:
-                        assert bbox.x0 >= 0.01, f"{unit} {name}: {bbox}"
-                        assert bbox.x1 <= 0.99, f"{unit} {name}: {bbox}"
-                        assert bbox.y0 >= 0.01, f"{unit} {name}: {bbox}"
-                        assert bbox.y1 <= 0.99, f"{unit} {name}: {bbox}"
+                artists = list(_canvas_label_bboxes(view))
+                assert len(artists) > 5, "missing tick labels"
+                for name, bbox in artists:
+                    assert bbox.x0 >= 0.01, f"{unit} {name}: {bbox}"
+                    assert bbox.x1 <= 0.99, f"{unit} {name}: {bbox}"
+                    assert bbox.y0 >= 0.01, f"{unit} {name}: {bbox}"
+                    assert bbox.y1 <= 0.99, f"{unit} {name}: {bbox}"
     finally:
         logger.removeHandler(handler)
     assert not messages, f"findfont warnings: {messages}"
@@ -2284,6 +2307,42 @@ def test_scaling_tab_has_no_backcalc_button(qapp) -> None:
     win.close()
 
 
+def test_scaling_tab_simplified_controls_and_fixed_units(qapp) -> None:
+    """Preset / unit / fiber-SEM / stack-spec selectors are gone; the
+    startup defaults load in fixed per-section units (mm / µm)."""
+    win = MainWindow()
+    s = win.scaling_tab
+    for attr in (
+        "presetCombo",
+        "unitCombo",
+        "importFiberSemButton",
+        "stackInverseButton",
+        "stackSpecCombo",
+    ):
+        assert not hasattr(s, attr), attr
+    assert hasattr(s, "importCaneSemButton")
+    assert s.stackForwardButton.text() == "Cane -> Stack"
+    assert s.stackParamLabel.text() == "S_stack (–)"
+    # Fixed per-section unit titles.
+    assert s.caneBox.title() == "Cane (stage E) [mm]"
+    assert s.jacketBox.title() == "Jacket [mm]"
+    assert s.fiberBox.title() == "Desired fiber (stage I, optional) [µm]"
+    assert s.tableBox.title() == "Stages E → I [mm]"
+    # Startup defaults: valid finite stages E-I, OD_f ~ 260 µm.
+    assert s._result is not None
+    assert s._result.feasibility.all_ok
+    for name in ("E", "F", "G", "H", "I"):
+        assert math.isfinite(s._result.stages[name].zeta)
+    assert read_double(s.dfEdit) == pytest.approx(260.0, abs=1.0)
+    assert read_double(s.odcEdit) == pytest.approx(3.8, rel=1e-6)
+    # S_stack-only Cane -> Stack run renders the table in mm.
+    s.stackForwardButton.click()
+    assert s._stack is not None
+    assert "Direction: Cane → Stack" in s.caneStackMetaLabel.text()
+    assert s.caneStackTable.item(0, 0).text().endswith("(mm)")
+    win.close()
+
+
 def test_scaling_backcalc_gates_sj_controls(qapp) -> None:
     """Back-calc disables S_j (auto-computed); Forward re-enables it."""
     win = MainWindow()
@@ -2302,7 +2361,7 @@ def test_scaling_backcalc_gates_sj_controls(qapp) -> None:
     s.odjEdit.setText("10.5")
     qapp.processEvents()
     assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
-    s.dfEdit.setText("0.27")
+    s.dfEdit.setText("270")  # target fiber D_f in µm
     qapp.processEvents()
     assert re.fullmatch(r"\d+\.\d{2}", s.sjEdit.text())
     assert s.sjSlider.value() == round(read_double(s.sjEdit) * 10)
@@ -2335,10 +2394,10 @@ def test_cross_section_capillary_walls_are_wedges(qapp) -> None:
     win = MainWindow()
     s = win.scaling_tab
     assert s._result is not None
-    scale = 500.0  # metres (diameters) -> displayed radii (mm)
-    for view, stage in (
-        (s.caneCanvas, s._result.stages["E"]),
-        (s.fiberCanvas, s._result.stages["I"]),
+    # Fixed per-section units: cane canvas in mm, fiber canvas in µm.
+    for view, stage, scale in (
+        (s.caneCanvas, s._result.stages["E"], 500.0),
+        (s.fiberCanvas, s._result.stages["I"], 5e5),
     ):
         wedges = [p for p in view.ax.patches if isinstance(p, Wedge)]
         assert wedges
@@ -2591,83 +2650,35 @@ def test_scaling_cane_stack_table_forward_populates(qapp) -> None:
     win.close()
 
 
-def test_scaling_cane_stack_table_inverse_matches(qapp) -> None:
-    """'Stack -> Cane' refreshes the cane edits + stage table and the
-    comparison table with matching Outer / Capillary ID/OD ratios."""
+def test_scaling_cane_stack_table_fixed_mm_units(qapp) -> None:
+    """The comparison table always renders lengths in mm (fixed unit,
+    no global toggle) while the ID/OD ratios stay dimensionless."""
     win = MainWindow()
     s = win.scaling_tab
+    assert not hasattr(s, "unitCombo")
     s.stackForwardButton.click()
     stack = s._stack
     assert stack is not None
-    s.stackInverseButton.click()
-    cane = s._stack_cane
-    assert cane is not None
-    assert "Stack → Cane" in s.caneStackMetaLabel.text()
-    # The cane edits and the stage table carry the inverted cane.
-    assert read_double(s.odcEdit) == pytest.approx(cane.OD_c * 1e3, rel=1e-4)
-    od_row = next(
-        i for i, (_l, attr) in enumerate(ScalingTab.STAGE_ROWS)
-        if attr == "OD_cane"
-    )
-    assert float(s.stageTable.item(od_row, 1).text()) == pytest.approx(
-        cane.OD_c * 1e3, rel=1e-4
-    )
     table = s.caneStackTable
     labels = _cs_labels(s)
-    r_ratio = labels.index("Outer ID/OD")
-    assert float(table.item(r_ratio, 1).text()) == pytest.approx(
-        stack.ID_stack / stack.OD_stack, rel=1e-4
-    )
-    assert float(table.item(r_ratio, 2).text()) == pytest.approx(
-        cane.zeta_c / cane.OD_c, rel=1e-4
-    )
-    r_cap = next(
-        r for r, lab in enumerate(labels) if lab.startswith("Cap. 1 ID/OD")
-    )
-    assert float(table.item(r_cap, 1).text()) == pytest.approx(
-        stack.d_st[0] / stack.Delta_st[0], rel=1e-4
-    )
-    assert float(table.item(r_cap, 2).text()) == pytest.approx(
-        cane.d_c[0] / cane.Delta_c[0], rel=1e-4
-    )
-    win.close()
-
-
-def test_scaling_cane_stack_table_unit_rescale(qapp) -> None:
-    """mm <-> µm rescales the length rows by 1000x while the Outer and
-    Capillary ID/OD ratios stay invariant."""
-    win = MainWindow()
-    s = win.scaling_tab
-    s.stackForwardButton.click()
-    table = s.caneStackTable
-    labels = _cs_labels(s)
+    for prefix in (
+        "OD (", "ID / Inner env. (", "Outer wall (",
+        "ζ bundle env. (", "D_core (", "d_1 bore ID (", "t_1 wall (",
+    ):
+        lab = next(x for x in labels if x.startswith(prefix))
+        assert lab.endswith("(mm)"), lab
+    assert "Outer ID/OD" in labels  # dimensionless: no unit suffix
     r_od = next(r for r, lab in enumerate(labels) if lab.startswith("OD ("))
-    r_wall = next(
-        r for r, lab in enumerate(labels) if lab.startswith("Outer wall")
-    )
-    r_ratio = labels.index("Outer ID/OD")
-    r_cap = next(
-        r for r, lab in enumerate(labels) if lab.startswith("Cap. 1 ID/OD")
-    )
-    od_mm = float(table.item(r_od, 1).text())
-    wall_mm = float(table.item(r_wall, 2).text())
-    ratio = float(table.item(r_ratio, 1).text())
-    cap = float(table.item(r_cap, 1).text())
-    s.unitCombo.setCurrentText("µm")
-    assert table.item(r_od, 0).text().endswith("(µm)")
-    assert table.item(r_wall, 0).text().endswith("(µm)")
     assert float(table.item(r_od, 1).text()) == pytest.approx(
-        od_mm * 1e3, rel=1e-4
+        stack.OD_stack * 1e3, rel=1e-4
     )
-    assert float(table.item(r_wall, 2).text()) == pytest.approx(
-        wall_mm * 1e3, rel=1e-4
+    # Fiber-target edits (µm) never rescale the mm stack table.
+    s.dfEdit.setText("255")
+    qapp.processEvents()
+    assert float(table.item(r_od, 1).text()) == pytest.approx(
+        stack.OD_stack * 1e3, rel=1e-4
     )
-    assert float(table.item(r_ratio, 1).text()) == pytest.approx(
-        ratio, rel=1e-4
-    )
-    assert float(table.item(r_cap, 1).text()) == pytest.approx(
-        cap, rel=1e-4
-    )
+    assert table.item(r_od, 0).text().endswith("(mm)")
     win.close()
 
 
