@@ -1971,26 +1971,98 @@ def _sem_two_ring_image() -> np.ndarray:
     return img
 
 
-def test_sem_inspector_wall_only_payload(qapp) -> None:
-    """Wall-only apply exports just the ring thicknesses in SI metres."""
+def test_sem_inspector_export_summary_and_apply_all(qapp) -> None:
+    """The export summary shows every value and Apply exports them all."""
+    img = _sem_two_ring_image()
     dlg = SemInspectorDialog(
-        image=_sem_two_ring_image(),
+        image=img,
         calibration=ScaleCalibration(2e-6),
         stage="cane",
+        nested=2,
+        n_cap=6,
+        known_od_mm=3.8,
     )
-    dlg.nestedSpin.setValue(2)
     dlg.redetectButton.click()
-    dlg.wallOnlyButton.click()
+    assert dlg.knownOdEdit.text() == "3.8"  # prefilled from the tab
+    assert "Apply to Cane Tab" in dlg.applyButton.text()
+    summary = dlg.exportSummaryLabel.text()
+    for token in (
+        "OD_c", "ID_c", "D_core_c", "n_cap", "nested", "cap1", "cap2",
+    ):
+        assert token in summary, summary
     p = dlg.payload()
-    assert p.stage == "cane"
-    assert p.od is None
-    assert p.d_core is None
-    assert p.n_cap is None
-    assert p.ring_bore == ()
-    assert len(p.ring_wall) == 2
-    assert p.ring_wall[0] == pytest.approx(40e-6, abs=4e-6)
-    assert p.ring_wall[1] == pytest.approx(20e-6, abs=3e-6)
+    assert p.od == pytest.approx(730.0 * 2e-6, rel=0.02)
+    # D_core_c = ID_c - 2 * (d_1 + 2 * t_1) from the circular estimate.
+    est = dlg._estimate
+    id_c = est.zeta_px * 2e-6
+    d1 = est.ring_bore_px[0] * 2e-6
+    t1 = est.ring_wall_px[0] * 2e-6
+    assert p.d_core == pytest.approx(id_c - 2.0 * (d1 + 2.0 * t1), rel=0.02)
+    assert p.d_core == pytest.approx(220.0 * 2e-6, rel=0.05)
+    assert p.n_cap == 6  # inherited from the Cane & Stack tab
     assert p.nested == 2
+    assert len(p.ring_bore) == 2 and len(p.ring_wall) == 2
+
+    # The single Apply button accepts the dialog.
+    dlg.applyButton.click()
+    assert dlg.result() == QDialog.DialogCode.Accepted
+
+    # The full payload lands cleanly in the Cane & Stack tab.
+    win = MainWindow()
+    s = win.scaling_tab
+    s.apply_sem_payload(p)
+    assert read_double(s.odcEdit) == pytest.approx(p.od * 1e3, rel=1e-6)
+    assert read_double(s.dcorecEdit) == pytest.approx(
+        p.d_core * 1e3, rel=1e-6
+    )
+    assert s.ncapSpinBox.value() == 6
+    assert s.nestedSpinBox.value() == 2
+    assert read_double(s.dcEdits[0]) == pytest.approx(
+        p.ring_bore[0] * 1e3, rel=1e-6
+    )
+    assert read_double(s.tcEdits[0]) == pytest.approx(
+        p.ring_wall[0] * 1e3, rel=1e-6
+    )
+    win.close()
+    dlg.close()
+
+
+def test_sem_inspector_removed_clutter(qapp) -> None:
+    """The streamlined dialog drops the caliper / bar / checkbox UI."""
+    dlg = SemInspectorDialog(image=None, stage="cane", nested=2)
+    for name in (
+        "toolBar",
+        "barLengthEdit",
+        "toolCaliper",
+        "profileCanvas",
+        "ncapHintSpin",
+        "nestedSpin",
+        "applyOdCheck",
+        "applyCoreCheck",
+        "applyNcapCheck",
+        "applyRingDChecks",
+        "applyRingTChecks",
+        "wallOnlyButton",
+        "selectAllButton",
+    ):
+        assert not hasattr(dlg, name), name
+    targets = [
+        dlg.circleTargetCombo.itemText(i)
+        for i in range(dlg.circleTargetCombo.count())
+    ]
+    assert targets == ["OD_c", "ID_c"]
+    assert "D_core" not in targets
+    assert "Nested rings: 2" in dlg.nestedLabel.text()
+    assert "from Cane & Stack" in dlg.nestedLabel.text()
+    rings = [
+        dlg.polyRingCombo.itemText(i)
+        for i in range(dlg.polyRingCombo.count())
+    ]
+    assert rings == ["cap1", "cap2"]
+    # known_od_mm prefill (invalid values fall back to the default).
+    dlg2 = SemInspectorDialog(image=None, stage="cane", known_od_mm=4.2)
+    assert dlg2.knownOdEdit.text() == "4.2"
+    dlg2.close()
     dlg.close()
 
 
@@ -2062,11 +2134,15 @@ def test_scaling_tab_import_cane_image_loads_rgb(
     class _FakeDialog:
         def __init__(
             self, image=None, calibration=None, stage="cane",
-            *, rgb=None, parent=None,
+            *, rgb=None, nested=1, n_cap=None, known_od_mm=None,
+            parent=None,
         ):
             seen["image"] = image
             seen["rgb"] = rgb
             seen["stage"] = stage
+            seen["nested"] = nested
+            seen["n_cap"] = n_cap
+            seen["known_od_mm"] = known_od_mm
 
         def exec(self):
             return QDialog.DialogCode.Accepted
@@ -2082,10 +2158,17 @@ def test_scaling_tab_import_cane_image_loads_rgb(
     monkeypatch.setattr(
         "app.dialogs.sem_inspector.SemInspectorDialog", _FakeDialog
     )
+    s.nestedSpinBox.setValue(2)
+    s.ncapSpinBox.setValue(7)
+    s.odcEdit.setText("3.9")
     s.importCaneSemButton.click()
     assert seen["stage"] == "cane"
     assert seen["image"] is not None and seen["image"].ndim == 2
     assert seen["rgb"] is not None and seen["rgb"].ndim == 3
+    # Inherited state flows from the Cane & Stack tab.
+    assert seen["nested"] == 2
+    assert seen["n_cap"] == 7
+    assert seen["known_od_mm"] == pytest.approx(3.9)
     assert read_double(s.odcEdit) == pytest.approx(1.2, rel=1e-9)
     win.close()
 
@@ -2102,12 +2185,20 @@ def test_sem_inspector_known_od_calibration(qapp) -> None:
 
 
 def test_sem_inspector_circle_targets_and_drag(qapp) -> None:
-    """3-point circles and rim drags update OD_c / ID_c / D_core."""
+    """3-point circles and rim drags update OD_c / ID_c."""
     img = _sem_two_ring_image()
     dlg = SemInspectorDialog(
         image=img, calibration=ScaleCalibration(2e-6), stage="cane",
     )
     pxm = 2e-6
+    # A known OD_c would re-calibrate on every OD_c circle edit; the
+    # fixed TIFF calibration stays active while it is disabled.
+    dlg.knownOdEdit.setText("0")
+    targets = [
+        dlg.circleTargetCombo.itemText(i)
+        for i in range(dlg.circleTargetCombo.count())
+    ]
+    assert targets == ["OD_c", "ID_c"]
     # OD_c: a 3-point circumcircle at radius 300 px around the centre.
     dlg.circleTargetCombo.setCurrentText("OD_c")
     dlg.toolCircle.click()
@@ -2118,9 +2209,11 @@ def test_sem_inspector_circle_targets_and_drag(qapp) -> None:
     p_od = dlg.payload()
     assert p_od.od == pytest.approx(600.0 * pxm, rel=1e-3)
 
-    # ID_c: a rim drag grows the zeta circle, moving D_core (zeta -
-    # ring-1 outer formula) by twice the radial change.
+    # ID_c: a rim drag grows the zeta circle, moving D_core_c
+    # (= ID_c - 2 * (d_1 + 2 * t_1)) by twice the radial change, and
+    # refreshes exportSummaryLabel live on release.
     p_before = dlg.payload()
+    summary_before = dlg.exportSummaryLabel.text()
     assert p_before.d_core is not None
     ze = next(c for c in dlg._effective_circles() if c.kind == "zeta")
     dlg.toolDrag.click()
@@ -2131,16 +2224,7 @@ def test_sem_inspector_circle_targets_and_drag(qapp) -> None:
     assert p_drag.d_core == pytest.approx(
         p_before.d_core + 80.0 * pxm, rel=1e-3
     )
-
-    # D_core: a 3-point circle at radius 200 px wins over the estimate.
-    dlg.circleTargetCombo.setCurrentText("D_core")
-    dlg.toolCircle.click()
-    for th in (1.0, 3.0, 5.0):
-        dlg._on_press(_mpl_event(
-            512.0 + 200.0 * math.cos(th), 512.0 + 200.0 * math.sin(th)
-        ))
-    p_core = dlg.payload()
-    assert p_core.d_core == pytest.approx(400.0 * pxm, rel=1e-3)
+    assert dlg.exportSummaryLabel.text() != summary_before
     dlg.close()
 
 
@@ -2150,13 +2234,13 @@ def test_sem_inspector_polygon_draw_drag_delete(qapp) -> None:
     img = _sem_two_ring_image()
     dlg = SemInspectorDialog(
         image=img, calibration=ScaleCalibration(2e-6), stage="cane",
+        nested=2,
     )
     pxm = 2e-6
 
-    def _trace(ring_text, boundary_text, cx, cy, radius):
+    def _trace(ring_text, trace_button, cx, cy, radius):
         dlg.polyRingCombo.setCurrentText(ring_text)
-        dlg.polyBoundaryCombo.setCurrentText(boundary_text)
-        dlg.toolPolygon.click()
+        trace_button.click()
         # Square-spaced vertices -> d_eq = r * sqrt(8 / pi) exactly.
         for k in range(4):
             th = 0.5 + k * math.pi / 2
@@ -2167,10 +2251,10 @@ def test_sem_inspector_polygon_draw_drag_delete(qapp) -> None:
 
     # One representative ring-1 tube (rho = 215 px, bore / wall 85/105)
     # and one representative ring-2 tube (rho = 245 px, 45/55).
-    _trace("cap1", "Inner (ID)", 512.0 + 215.0, 512.0, 85.0)
-    _trace("cap1", "Outer (OD)", 512.0 + 215.0, 512.0, 105.0)
-    _trace("cap2", "Inner (ID)", 512.0 + 245.0, 512.0, 45.0)
-    _trace("cap2", "Outer (OD)", 512.0 + 245.0, 512.0, 55.0)
+    _trace("cap1", dlg.traceInnerButton, 512.0 + 215.0, 512.0, 85.0)
+    _trace("cap1", dlg.traceOuterButton, 512.0 + 215.0, 512.0, 105.0)
+    _trace("cap2", dlg.traceInnerButton, 512.0 + 245.0, 512.0, 45.0)
+    _trace("cap2", dlg.traceOuterButton, 512.0 + 245.0, 512.0, 55.0)
 
     p = dlg.payload()
     # A 4-vertex polygon at radius r has d_eq = r * sqrt(8 / pi).
@@ -2181,6 +2265,7 @@ def test_sem_inspector_polygon_draw_drag_delete(qapp) -> None:
     assert p.ring_wall[0] == pytest.approx(t1 * pxm, rel=1e-3)
     assert p.ring_bore[1] == pytest.approx(d2 * pxm, rel=1e-3)
     assert len(p.ring_bore) == 2 and len(p.ring_wall) == 2
+    assert p.nested == 2
     # < 3 traced cap1 pairs -> the detected n_cap is preserved (not 1).
     assert p.n_cap is not None
     assert p.n_cap == dlg._estimate.n_cap
@@ -2213,6 +2298,122 @@ def test_sem_inspector_polygon_draw_drag_delete(qapp) -> None:
     dlg.polyRingCombo.setCurrentText("cap2")
     dlg.clearRingButton.click()
     assert not dlg._polygons
+    dlg.close()
+
+
+def test_sem_inspector_zoom_preserved_across_edits(qapp) -> None:
+    """xlim/ylim survive tracing, vertex drag / insert / delete and
+    circle rim drags; only Reset View re-frames the canvas."""
+    img = _sem_two_ring_image()
+    dlg = SemInspectorDialog(
+        image=img, calibration=ScaleCalibration(2e-6), stage="cane",
+        nested=1,
+    )
+    dlg.knownOdEdit.setText("0")
+    cx, cy = 512.0 + 215.0, 512.0
+    dlg._ax.set_xlim(cx - 150.0, cx + 150.0)
+    dlg._ax.set_ylim(cy + 150.0, cy - 150.0)
+    xlim = dlg._ax.get_xlim()
+    ylim = dlg._ax.get_ylim()
+
+    # Trace a 4-vertex cap1 inner polygon while zoomed in.
+    dlg.polyRingCombo.setCurrentText("cap1")
+    dlg.traceInnerButton.click()
+    for k in range(4):
+        th = 0.5 + k * math.pi / 2
+        dlg._on_press(_mpl_event(
+            cx + 85.0 * math.cos(th), cy + 85.0 * math.sin(th)
+        ))
+    dlg.finishPolyButton.click()
+    assert dlg._ax.get_xlim() == xlim
+    assert dlg._ax.get_ylim() == ylim
+
+    # Vertex drag keeps the view.
+    v0 = dlg._polygons[0].vertices[0].copy()
+    dlg.toolDrag.click()
+    dlg._on_press(_mpl_event(v0[0], v0[1]))
+    dlg._on_motion(_mpl_event(v0[0] + 25.0, v0[1] - 10.0))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    assert dlg._polygons[0].vertices[0][0] == pytest.approx(v0[0] + 25.0)
+    assert dlg._ax.get_xlim() == xlim
+    assert dlg._ax.get_ylim() == ylim
+
+    # Clicking near an edge (offset by ~4 screen px at high zoom)
+    # inserts a vertex there and drags it immediately.
+    v0b = dlg._polygons[0].vertices[0].copy()
+    v1 = dlg._polygons[0].vertices[1].copy()
+    mid = (v0b + v1) / 2.0
+    offset_data = 4.0 / dlg._px_per_data()
+    dlg._on_press(_mpl_event(mid[0] + offset_data, mid[1]))
+    dlg._on_motion(_mpl_event(mid[0] + 5.0, mid[1] + 5.0))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    assert dlg._polygons[0].vertices.shape[0] == 5
+    assert dlg._ax.get_xlim() == xlim
+    assert dlg._ax.get_ylim() == ylim
+
+    # Right-click a vertex to delete it (the polygon keeps >= 3).
+    v_del = dlg._polygons[0].vertices[2].copy()
+    dlg._on_press(_mpl_event(v_del[0], v_del[1], button=3))
+    assert dlg._polygons[0].vertices.shape[0] == 4
+    assert dlg._ax.get_xlim() == xlim
+    assert dlg._ax.get_ylim() == ylim
+
+    # The Delete key removes the selected vertex as well.
+    vsel = dlg._polygons[0].vertices[1].copy()
+    dlg._on_press(_mpl_event(vsel[0], vsel[1]))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    dlg.keyPressEvent(SimpleNamespace(
+        key=lambda: Qt.Key.Key_Delete, accept=lambda: None
+    ))
+    assert dlg._polygons[0].vertices.shape[0] == 3
+    assert dlg._ax.get_xlim() == xlim
+    assert dlg._ax.get_ylim() == ylim
+
+    # Circle rim drag keeps the view, too.
+    od = next(c for c in dlg._effective_circles() if c.kind == "od")
+    dlg._on_press(_mpl_event(od.xc + od.r, od.yc))
+    dlg._on_motion(_mpl_event(od.xc + od.r + 20.0, od.yc))
+    dlg._on_release(_mpl_event(0.0, 0.0))
+    assert dlg._ax.get_xlim() == xlim
+    assert dlg._ax.get_ylim() == ylim
+
+    # Reset View restores the full-image extent.
+    dlg.resetViewButton.click()
+    assert dlg._ax.get_xlim() != xlim
+    assert dlg._ax.get_xlim() == pytest.approx((-0.5, 1023.5))
+    assert dlg._ax.get_ylim() == pytest.approx((1023.5, -0.5))
+    dlg.close()
+
+
+def test_sem_inspector_double_click_never_closes(qapp) -> None:
+    """Rapid double-clicks append vertices; they never close a polygon."""
+    img = _sem_two_ring_image()
+    dlg = SemInspectorDialog(
+        image=img, calibration=ScaleCalibration(2e-6), stage="cane",
+        nested=1,
+    )
+    dlg.polyRingCombo.setCurrentText("cap1")
+    dlg.traceInnerButton.click()
+    cx, cy = 512.0 + 215.0, 512.0
+    for k in range(4):
+        th = 0.5 + k * math.pi / 2
+        dlg._on_press(_mpl_event(
+            cx + 85.0 * math.cos(th), cy + 85.0 * math.sin(th)
+        ))
+    last_th = 0.5 + 1.5 * math.pi
+    last = (
+        cx + 85.0 * math.cos(last_th), cy + 85.0 * math.sin(last_th)
+    )
+    # Rapid double-clicks on the last vertex: appended, not closed.
+    dlg._on_press(_mpl_event(last[0], last[1], dblclick=True))
+    dlg._on_press(_mpl_event(last[0], last[1], dblclick=True))
+    assert dlg._poly_clicks
+    assert not dlg._polygons
+    # Right-click closes the polygon (with the duplicated vertices).
+    dlg._on_press(_mpl_event(last[0], last[1], button=3))
+    assert not dlg._poly_clicks
+    assert len(dlg._polygons) == 1
+    assert dlg._polygons[0].vertices.shape[0] == 6
     dlg.close()
 
 

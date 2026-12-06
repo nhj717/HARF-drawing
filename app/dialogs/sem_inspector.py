@@ -3,32 +3,36 @@
 Interactive measurement front-end for
 :mod:`src.sem_metrology`: shows the micrograph, overlays the
 detected circles (OD, zeta envelope, ring bores / outers) and
-editable capillary polygons, and offers six canvas tools:
+editable capillary polygons, and offers a streamlined step-by-step
+workflow:
 
-* **Scale bar** -- two clicks on the bar ends + a bar length in µm.
-* **Circle (3 pt)** -- fit a circumcircle to 3 clicked points and
-  install it as the selected circular target (``OD_c`` / ``ID_c`` /
-  ``D_core``).
-* **Edit / Drag** -- drag polygon vertices (<10 px), circle rims
-  (<12 px, radius edit) or circle centers (move).
-* **Wall caliper** -- press-drag across a wall to see the
-  strip-averaged profile, its derivative and the sub-pixel wall
-  thickness.
-* **Draw polygon** -- click capillary bore / wall vertices for the
-  selected ring (``cap1..cap3``) and boundary (Inner / Outer);
-  close via double-click, right-click, the start vertex or the
-  Finish Polygon button (Esc / Backspace undo).
+* **1. Calibration (OD_c)** -- enter the known cane outer diameter
+  and press ``Apply OD_c`` to derive the pixel size from the fitted
+  ``OD_c`` circle; editing the ``OD_c`` circle re-calibrates
+  automatically while a valid known ``OD_c`` is entered.
+* **2. Cane circles** -- ``Auto Select All`` runs the
+  annotation-aware polygon pipeline (:func:`estimate_cane_polygons`),
+  ``Circle (3 pt)`` installs a circumcircle as the selected target
+  (``OD_c`` / ``ID_c``), ``Pan / Zoom`` hands the canvas back to the
+  navigation toolbar.
+* **3. Capillary polygons** -- ``Trace Inner (ID)`` / ``Trace Outer
+  (OD)`` start a boundary trace for the selected ring
+  (``cap1..cap{nested}``); close via the start vertex, right-click,
+  ``Enter`` or ``Finish Polygon`` (``Esc`` / ``Backspace`` undo).
+  ``Edit / Add / Delete`` drags vertices, inserts vertices on edge
+  clicks and deletes them again (right-click or ``Del``).
+* **4. Export** -- every exported value is shown in the read-only
+  summary and pushed to the Cane & Stack tab with a single
+  ``Apply to Cane Tab``.
 
-Known-``OD_c`` calibration derives the pixel size from the detected
-outer diameter, and **Auto Select** runs the annotation-aware
-polygon pipeline (:func:`estimate_cane_polygons`) to populate the
-circles and editable polygons automatically.
-
-The resulting :class:`SemApplyPayload` carries SI metres; ``None``
-fields are left untouched by the receiving tab.  Ring bores /
-walls are polygon-first (area-equivalent metrics averaged over the
-complete inner+outer pairs of each ring) and fall back to the
-circular estimates for rings without a polygon pair.
+The nested-ring count and ``n_cap`` are inherited read-only from the
+Scaling tab (``n_cap`` is only overridden when Auto Select traces
+``>= 3`` ``cap1`` capillaries).  The resulting
+:class:`SemApplyPayload` carries SI metres; ring bores / walls are
+polygon-first (area-equivalent metrics averaged over the complete
+inner+outer pairs of each ring) and fall back to the circular
+estimates for rings without a polygon pair.  ``D_core_c`` is
+auto-computed as ``ID_c - 2 * (d_1 + 2 * t_1)``.
 """
 
 from __future__ import annotations
@@ -47,7 +51,6 @@ from PySide6.QtCore import QLocale, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -57,7 +60,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -83,12 +85,9 @@ from src.sem_metrology import (
     Polarity,
     ScaleCalibration,
     calibrate_from_known_od,
-    calibrate_from_scale_bar,
     estimate_cane_polygons,
     estimate_cross_section,
     fit_circle_3pt,
-    inscribed_core_circle,
-    measure_wall_profile_subpixel,
     normalize_sem_image,
     polygon_equivalent_metrics,
 )
@@ -107,22 +106,22 @@ _KIND_COLORS = {
 _CIRCLE_TARGETS: tuple[tuple[str, str], ...] = (
     ("OD_c", "od"),
     ("ID_c", "zeta"),
-    ("D_core", "core"),
 )
 
 _MODE_HINTS = {
-    "pan": "Pan: drag to move (zoom via the toolbar).",
-    "bar": "Scale bar: click both ends of the bar.",
-    "circle": "Circle: click 3 points on the selected target rim.",
-    "drag": "Edit / Drag: drag polygon vertices (<10 px) or circle "
-    "rims (<12 px) / centers.",
-    "caliper": "Caliper: press on one wall face and drag across.",
-    "polygon": "Draw polygon: click vertices; close via double-click, "
-    "right-click, the start vertex or Finish Polygon (Esc undoes).",
+    "pan": "Pan / Zoom: drag to pan, wheel or toolbar to zoom.",
+    "circle": "Circle (3 pt): click 3 points on the selected rim.",
+    "drag": "Edit / Add / Delete: drag a vertex; click an edge to "
+    "insert one; right-click or Del a vertex to delete it.",
+    "polygon": "Trace: click boundary vertices; click near the start "
+    "vertex, right-click, Enter or Finish Polygon to close "
+    "(Esc / Backspace undo).",
 }
 
-# Vertex grab radius (px) and circle rim grab radius (px).
+# Vertex grab radius (screen px), edge-insert radius (screen px) and
+# circle rim grab radius (screen px).
 _VERTEX_GRAB_PX = 10.0
+_EDGE_GRAB_PX = 8.0
 _RIM_GRAB_PX = 12.0
 
 
@@ -131,7 +130,7 @@ class SemApplyPayload:
     """Measurements to push into the Scaling tab (SI metres).
 
     ``stage`` is ``"cane"`` or ``"fiber"``; every other field is
-    ``None`` / empty when the user left it unchecked.
+    ``None`` / empty when it could not be measured.
     """
 
     stage: str
@@ -141,17 +140,6 @@ class SemApplyPayload:
     ring_bore: tuple[float, ...] = ()
     ring_wall: tuple[float, ...] = ()
     nested: int = 0
-
-
-def _grid_rows(title: str, rows: list[tuple[str, QWidget]]) -> QGroupBox:
-    """A titled group box with a two-column label / widget grid."""
-    box = QGroupBox(title)
-    layout = QGridLayout(box)
-    for r, (label, widget) in enumerate(rows):
-        layout.addWidget(QLabel(label), r, 0)
-        layout.addWidget(widget, r, 1)
-    layout.setColumnStretch(1, 1)
-    return box
 
 
 def _point_in_polygon(x: float, y: float, v: np.ndarray) -> bool:
@@ -180,14 +168,17 @@ class SemInspectorDialog(QDialog):
         stage: str = "cane",
         *,
         rgb: np.ndarray | None = None,
+        nested: int = 1,
+        n_cap: int | None = None,
+        known_od_mm: float | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         # Idempotent app-level no-wheel guard (also covers the dialog's
-        # QSpinBox / QDoubleSpinBox / QComboBox widgets).
+        # QDoubleSpinBox / QComboBox widgets).
         install_no_wheel_filter()
         self.setWindowTitle(f"SEM / Microscope Inspector ({stage})")
-        self.resize(1120, 760)
+        self.resize(1360, 860)
         self._image = None if image is None else np.asarray(image, float)
         # Optional RGB source (H, W, 3) for the annotation-aware Auto
         # Select polygon pipeline (estimate_cane_polygons).
@@ -195,23 +186,36 @@ class SemInspectorDialog(QDialog):
         self._calibration = calibration or ScaleCalibration(None)
         self._stage = "fiber" if stage == "fiber" else "cane"
         self._pixel_size_m = self._calibration.pixel_size_m
+        # Ring count inherited read-only from the Cane & Stack tab.
+        self._nested = int(min(3, max(1, int(nested))))
+        # Capillary count inherited from the Cane & Stack tab; only a
+        # >= 3-pair Auto Select trace overrides it (see payload()).
+        self._n_cap = None if n_cap is None else int(n_cap)
+        # Known OD_c prefill (mm); invalid values fall back to 3.8.
+        od_default = 3.8
+        try:
+            od_request = float(known_od_mm)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            od_request = od_default
+        if not math.isfinite(od_request) or od_request <= 0.0:
+            od_request = od_default
+        self._od_default_mm = od_request
         self._estimate: CrossSectionEstimate | None = None
         self._norm: np.ndarray | None = None
         self._norm_y0 = 0
         self._overrides: dict[
             tuple[str, int, int], tuple[float, float, float]
         ] = {}
-        # User-drawn circles (e.g. a D_core circle on an estimate that
+        # User-drawn circles (e.g. an ID_c circle on an estimate that
         # detected none) kept separate from the estimate's circles.
         self._added_circles: list[MeasuredCircle] = []
         # Editable capillary polygons (cap_inner / cap_outer, ring 1-3).
         self._polygons: list[MeasuredPolygon] = []
         self._poly_clicks: list[tuple[float, float]] = []
         self._selected_poly: int | None = None
+        self._selected_vertex: int | None = None
         self._last_click: tuple[float, float] | None = None
         self._clicks: list[tuple[float, float]] = []
-        self._caliper_p0: tuple[float, float] | None = None
-        self._caliper_p1: tuple[float, float] | None = None
         self._drag_key: tuple[str, int, int] | None = None
         self._drag_origin: tuple[float, float] | None = None
         self._drag_center: tuple[float, float] | None = None
@@ -220,66 +224,58 @@ class SemInspectorDialog(QDialog):
         self._drag_poly: int | None = None
         self._drag_vertex: int | None = None
         self._mode = "pan"
+        # Boundary traced by the Trace Inner / Trace Outer buttons.
+        self._draw_boundary = "cap_inner"
+        # Zoom / pan is preserved across renders once content is shown;
+        # only the initial layout or Reset View re-frame the canvas.
+        self._view_initialized = False
         self._build_ui()
         if self._image is not None:
             self._detect()
 
     # -- UI construction ------------------------------------------------------
     def _build_ui(self) -> None:
-        # Figures first: style_dark_figure also fixes Matplotlib fonts.
-        self.figure = Figure(figsize=(7.2, 7.2))
+        # Figure first: style_dark_figure also fixes Matplotlib fonts.
+        self.figure = Figure(figsize=(9.0, 8.4))
         self.canvas = FigureCanvasQTAgg(self.figure)
         self._ax = self.figure.add_subplot(111)
+        self.figure.subplots_adjust(0.01, 0.01, 0.99, 0.99)
         self.navToolbar = NavigationToolbar2QT(self.canvas, self)
-        self.profileFigure = Figure(figsize=(7.2, 2.4))
-        self.profileCanvas = FigureCanvasQTAgg(self.profileFigure)
-        self._prof_ax = self.profileFigure.add_subplot(211)
-        self._prof_dax = self.profileFigure.add_subplot(212)
         style_dark_figure(self.figure, [self._ax])
-        style_dark_figure(
-            self.profileFigure, [self._prof_ax, self._prof_dax]
+        self.resetViewButton = QPushButton("Reset View")
+        self.resetViewButton.setToolTip(
+            "Restore the full-image view (zoom is otherwise preserved)"
         )
-        self.profileCanvas.setMinimumHeight(170)
 
-        # Canvas tools (exclusive).
-        self.toolPan = QPushButton("Pan")
-        self.toolBar = QPushButton("Scale bar")
+        # Canvas tools (exclusive): pan, 3-point circles, polygon edit
+        # and the two boundary trace starters.
+        self.toolPan = QPushButton("Pan / Zoom")
         self.toolCircle = QPushButton("Circle (3 pt)")
-        self.toolDrag = QPushButton("Edit / Drag")
-        self.toolCaliper = QPushButton("Wall caliper")
-        self.toolPolygon = QPushButton("Draw Polygon")
+        self.toolDrag = QPushButton("Edit / Add / Delete")
+        self.traceInnerButton = QPushButton("Trace Inner (ID)")
+        self.traceOuterButton = QPushButton("Trace Outer (OD)")
         self.circleTargetCombo = QComboBox()
         self.circleTargetCombo.addItems(
             tuple(label for label, _kind in _CIRCLE_TARGETS)
         )
         self.circleTargetCombo.setToolTip(
             "Circular target installed by Circle (3 pt) and rim-dragged "
-            "by Edit / Drag"
+            "by Edit / Add / Delete"
         )
         self._tool_group = QButtonGroup(self)
         for btn, tid in (
             (self.toolPan, 0),
-            (self.toolBar, 1),
-            (self.toolCircle, 2),
-            (self.toolDrag, 3),
-            (self.toolCaliper, 4),
-            (self.toolPolygon, 5),
+            (self.toolCircle, 1),
+            (self.toolDrag, 2),
+            (self.traceInnerButton, 3),
+            (self.traceOuterButton, 4),
         ):
             btn.setCheckable(True)
             self._tool_group.addButton(btn, tid)
         self.toolPan.setChecked(True)
         self._tool_group.idClicked.connect(self._on_tool)
-        tools_box = QGroupBox("Canvas tools")
-        tools_grid = QGridLayout(tools_box)
-        tools_grid.addWidget(self.toolPan, 0, 0)
-        tools_grid.addWidget(self.toolBar, 0, 1)
-        tools_grid.addWidget(self.toolCircle, 1, 0)
-        tools_grid.addWidget(self.circleTargetCombo, 1, 1)
-        tools_grid.addWidget(self.toolDrag, 2, 0)
-        tools_grid.addWidget(self.toolPolygon, 2, 1)
-        tools_grid.addWidget(self.toolCaliper, 3, 0, 1, 2)
 
-        # Detection controls.
+        # Detection controls (drive Re-detect / Auto Select All).
         self.polarityCombo = QComboBox()
         self.polarityCombo.addItems(("Bright silica", "Dark boundaries"))
         self.plowSpin = QDoubleSpinBox()
@@ -294,172 +290,147 @@ class SemInspectorDialog(QDialog):
         self.phighSpin.setDecimals(1)
         self.phighSpin.setSuffix(" %")
         self.phighSpin.setLocale(QLocale.c())
-        self.ncapHintSpin = QSpinBox()
-        self.ncapHintSpin.setRange(0, 12)
-        self.ncapHintSpin.setValue(0)
-        self.ncapHintSpin.setSpecialValueText("auto")
-        self.ncapHintSpin.setLocale(QLocale.c())
-        self.nestedSpin = QSpinBox()
-        self.nestedSpin.setRange(1, 3)
-        self.nestedSpin.setValue(1)
-        self.nestedSpin.setLocale(QLocale.c())
         self.redetectButton = QPushButton("Re-detect")
-        self.autoSelectButton = QPushButton("Auto Select")
+        self.autoSelectButton = QPushButton("Auto Select All")
         self.autoSelectButton.setToolTip(
             "Run the annotation-aware polygon pipeline "
-            "(estimate_cane_polygons) and populate OD_c / ID_c / D_core "
+            "(estimate_cane_polygons) and populate OD_c / ID_c "
             "circles plus editable cap1..3 inner/outer polygons"
         )
-        det_box = _grid_rows(
-            "Detection",
-            [
-                ("Polarity", self.polarityCombo),
-                ("p_low", self.plowSpin),
-                ("p_high", self.phighSpin),
-                ("n_cap hint", self.ncapHintSpin),
-                ("Nested rings", self.nestedSpin),
-            ],
-        )
-        det_grid = det_box.layout()
-        assert isinstance(det_grid, QGridLayout)
-        det_buttons = QHBoxLayout()
-        det_buttons.addWidget(self.redetectButton)
-        det_buttons.addWidget(self.autoSelectButton)
-        det_grid.addLayout(det_buttons, 5, 0, 1, 2)
 
-        # Calibration controls.
-        self.barLengthEdit = make_double_edit(
-            50.0, 0.0, 1e5, tooltip="Scale-bar length (µm)"
-        )
+        # 1. Calibration (OD_c).
         self.knownOdEdit = make_double_edit(
-            3.8, 0.0, 1e3, tooltip="Known cane outer diameter OD_c (mm)"
+            self._od_default_mm, 0.0, 1e3,
+            tooltip="Known cane outer diameter OD_c (mm)",
         )
-        self.knownOdApplyButton = QPushButton("Apply")
+        self.knownOdApplyButton = QPushButton("Apply OD_c")
         self.knownOdApplyButton.setToolTip(
             "Derive the pixel size from the known physical OD_c and "
             "the detected outer-diameter circle"
         )
         self.pixelSizeLabel = QLabel("not calibrated")
         self.pixelSizeLabel.setWordWrap(True)
-        cal_box = QGroupBox("Calibration")
+        cal_box = QGroupBox("1. Calibration (OD_c)")
         cal_grid = QGridLayout(cal_box)
-        cal_grid.addWidget(QLabel("Bar length (µm)"), 0, 0)
-        cal_grid.addWidget(self.barLengthEdit, 0, 1)
-        cal_grid.addWidget(QLabel("Known OD_c (mm)"), 1, 0)
-        cal_grid.addWidget(self.knownOdEdit, 1, 1)
-        cal_grid.addWidget(self.knownOdApplyButton, 1, 2)
-        cal_grid.addWidget(self.pixelSizeLabel, 2, 0, 1, 3)
+        cal_grid.addWidget(QLabel("Known OD_c (mm)"), 0, 0)
+        cal_grid.addWidget(self.knownOdEdit, 0, 1)
+        cal_grid.addWidget(self.knownOdApplyButton, 1, 0, 1, 2)
+        cal_grid.addWidget(self.pixelSizeLabel, 2, 0, 1, 2)
         cal_grid.setColumnStretch(1, 1)
 
-        # Capillary polygon controls.
+        # 2. Cane circles & auto select.
+        circles_box = QGroupBox("2. Cane Circles & Auto Select")
+        circles_grid = QGridLayout(circles_box)
+        circles_grid.addWidget(self.autoSelectButton, 0, 0)
+        circles_grid.addWidget(self.redetectButton, 0, 1)
+        circles_grid.addWidget(QLabel("Polarity"), 1, 0)
+        circles_grid.addWidget(self.polarityCombo, 1, 1)
+        circles_grid.addWidget(QLabel("p_low"), 2, 0)
+        circles_grid.addWidget(self.plowSpin, 2, 1)
+        circles_grid.addWidget(QLabel("p_high"), 3, 0)
+        circles_grid.addWidget(self.phighSpin, 3, 1)
+        circles_grid.addWidget(self.toolCircle, 4, 0)
+        circles_grid.addWidget(self.circleTargetCombo, 4, 1)
+        circles_grid.addWidget(self.toolPan, 5, 0, 1, 2)
+        circles_grid.setColumnStretch(1, 1)
+
+        # 3. Capillary polygons (nested count inherited read-only).
+        self.nestedLabel = QLabel(
+            f"Nested rings: {self._nested} (from Cane & Stack)"
+        )
+        self.nestedLabel.setWordWrap(True)
         self.polyRingCombo = QComboBox()
-        self.polyRingCombo.addItems(("cap1", "cap2", "cap3"))
-        self.polyBoundaryCombo = QComboBox()
-        self.polyBoundaryCombo.addItems(("Inner (ID)", "Outer (OD)"))
+        self.polyRingCombo.addItems(
+            tuple(f"cap{i + 1}" for i in range(self._nested))
+        )
         self.finishPolyButton = QPushButton("Finish Polygon")
-        self.deletePolyButton = QPushButton("Delete Polygon")
+        self.deletePolyButton = QPushButton("Delete Cap")
         self.clearRingButton = QPushButton("Clear Ring")
-        poly_box = QGroupBox("Capillary polygons")
+        poly_box = QGroupBox("3. Capillary Polygons")
         poly_grid = QGridLayout(poly_box)
-        poly_grid.addWidget(QLabel("Ring"), 0, 0)
-        poly_grid.addWidget(self.polyRingCombo, 0, 1)
-        poly_grid.addWidget(QLabel("Boundary"), 1, 0)
-        poly_grid.addWidget(self.polyBoundaryCombo, 1, 1)
-        poly_buttons = QHBoxLayout()
-        poly_buttons.addWidget(self.finishPolyButton)
-        poly_buttons.addWidget(self.deletePolyButton)
-        poly_grid.addLayout(poly_buttons, 2, 0, 1, 2)
-        poly_grid.addWidget(self.clearRingButton, 3, 0, 1, 2)
+        poly_grid.addWidget(self.nestedLabel, 0, 0, 1, 2)
+        poly_grid.addWidget(QLabel("Ring"), 1, 0)
+        poly_grid.addWidget(self.polyRingCombo, 1, 1)
+        poly_grid.addWidget(self.traceInnerButton, 2, 0)
+        poly_grid.addWidget(self.traceOuterButton, 2, 1)
+        poly_grid.addWidget(self.finishPolyButton, 3, 0)
+        poly_grid.addWidget(self.toolDrag, 3, 1)
+        poly_grid.addWidget(self.deletePolyButton, 4, 0)
+        poly_grid.addWidget(self.clearRingButton, 4, 1)
         poly_grid.setColumnStretch(1, 1)
 
-        # Apply-to-tab checkboxes.
-        self.applyOdCheck = QCheckBox("OD (outer diameter)")
-        self.applyCoreCheck = QCheckBox("D_core (core diameter)")
-        self.applyNcapCheck = QCheckBox("n_cap (capillary count)")
-        self.applyRingDChecks = [
-            QCheckBox(f"d_{i + 1} (ring {i + 1} bore)") for i in range(3)
-        ]
-        self.applyRingTChecks = [
-            QCheckBox(f"t_{i + 1} (ring {i + 1} wall)") for i in range(3)
-        ]
-        self.applyOdCheck.setChecked(True)
-        self.applyCoreCheck.setChecked(True)
-        self.applyNcapCheck.setChecked(True)
-        self.applyRingDChecks[0].setChecked(True)
-        self.applyRingTChecks[0].setChecked(True)
-        self.wallOnlyButton = QPushButton("Wall thicknesses only")
-        self.selectAllButton = QPushButton("Select all")
-        apply_box = QGroupBox(f"Apply to {self._stage} tab")
-        apply_layout = QVBoxLayout(apply_box)
-        for check in (
-            self.applyOdCheck,
-            self.applyCoreCheck,
-            self.applyNcapCheck,
-            *self.applyRingDChecks,
-            *self.applyRingTChecks,
-        ):
-            apply_layout.addWidget(check)
-        apply_buttons = QHBoxLayout()
-        apply_buttons.addWidget(self.wallOnlyButton)
-        apply_buttons.addWidget(self.selectAllButton)
-        apply_layout.addLayout(apply_buttons)
-
-        # Summary + status.
+        # Estimate readout.
         self.infoLabel = QLabel("No analysis yet.")
         self.infoLabel.setWordWrap(True)
         self.infoLabel.setFont(QFont(mono_font_family(), 9))
         info_box = QGroupBox("Estimate")
         info_layout = QVBoxLayout(info_box)
         info_layout.addWidget(self.infoLabel)
+
+        # 4. Export summary + single apply.
+        unit = "mm" if self._stage == "cane" else "µm"
+        self.exportSummaryLabel = QLabel("Not calibrated yet.")
+        self.exportSummaryLabel.setWordWrap(True)
+        self.exportSummaryLabel.setFont(QFont(mono_font_family(), 9))
+        self.applyButton = QPushButton(
+            f"Apply to {'Cane' if self._stage == 'cane' else 'Fiber'} Tab"
+        )
+        self.applyButton.setToolTip(
+            "Export every value below to the Cane & Stack tab"
+        )
+        self.applyButton.setDefault(True)
+        export_box = QGroupBox(f"4. Values to Export to Cane & Stack [{unit}]")
+        export_layout = QVBoxLayout(export_box)
+        export_layout.addWidget(self.exportSummaryLabel)
+        export_layout.addWidget(self.applyButton)
+
         self.statusLabel = QLabel("Ready.")
         self.statusLabel.setWordWrap(True)
 
         self.buttonBox = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Cancel
         )
 
-        # Layout.
+        # Layout: compact scrolling sidebar + maximized canvas.
         left = QWidget()
+        left.setMinimumWidth(300)
+        left.setMaximumWidth(352)
         left_layout = QVBoxLayout(left)
-        left_layout.addWidget(tools_box)
-        left_layout.addWidget(det_box)
         left_layout.addWidget(cal_box)
+        left_layout.addWidget(circles_box)
         left_layout.addWidget(poly_box)
-        left_layout.addWidget(apply_box)
         left_layout.addWidget(info_box)
+        left_layout.addWidget(export_box)
         left_layout.addWidget(self.statusLabel)
         left_layout.addStretch(1)
 
+        top_row = QHBoxLayout()
+        top_row.addWidget(self.navToolbar, 1)
+        top_row.addWidget(self.resetViewButton)
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        right_layout.addWidget(self.navToolbar)
+        right_layout.addLayout(top_row)
         right_layout.addWidget(self.canvas, stretch=1)
-        right_layout.addWidget(self.profileCanvas)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(wrap_scroll(left))
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes((352, 1000))
         layout = QVBoxLayout(self)
         layout.addWidget(splitter)
         layout.addWidget(self.buttonBox)
 
         # Signal wiring.
+        self.resetViewButton.clicked.connect(self._reset_view)
         self.redetectButton.clicked.connect(self._detect)
         self.autoSelectButton.clicked.connect(self._auto_select)
         self.knownOdApplyButton.clicked.connect(self._apply_known_od)
         self.finishPolyButton.clicked.connect(self._finish_polygon)
         self.deletePolyButton.clicked.connect(self._delete_polygon)
         self.clearRingButton.clicked.connect(self._clear_ring)
-        self.wallOnlyButton.clicked.connect(
-            lambda: self._set_apply(walls_only=True)
-        )
-        self.selectAllButton.clicked.connect(
-            lambda: self._set_apply(walls_only=False)
-        )
-        self.buttonBox.accepted.connect(self.accept)
+        self.applyButton.clicked.connect(self.accept)
         self.buttonBox.rejected.connect(self.reject)
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
@@ -480,8 +451,8 @@ class SemInspectorDialog(QDialog):
                 self._image,
                 polarity,
                 self._pixel_size_m,
-                n_cap_hint=self.ncapHintSpin.value() or None,
-                nested_hint=self.nestedSpin.value(),
+                n_cap_hint=self._n_cap,
+                nested_hint=self._nested,
                 p_low=self.plowSpin.value(),
                 p_high=self.phighSpin.value(),
             )
@@ -535,20 +506,11 @@ class SemInspectorDialog(QDialog):
         self._polygons = list(estimate.polygons)
         self._poly_clicks.clear()
         self._selected_poly = None
+        self._selected_vertex = None
         if calibration is not None:
             self._calibration = calibration
             if calibration.pixel_size_m:
                 self._pixel_size_m = calibration.pixel_size_m
-        n_rings = len(estimate.ring_bore_px)
-        target = min(3, n_rings) if n_rings else 1
-        poly_rings = {p.ring for p in self._polygons if 1 <= p.ring <= 3}
-        for ring in sorted(poly_rings):
-            # Detected polygon pairs opt their rings into the payload
-            # (circles-only rings keep their manual checkbox state).
-            self.applyRingDChecks[ring - 1].setChecked(True)
-            self.applyRingTChecks[ring - 1].setChecked(True)
-            target = max(target, ring)
-        self.nestedSpin.setValue(max(1, target))
         self._update_info()
         self._render()
         self._set_status("Analysis installed.")
@@ -580,25 +542,34 @@ class SemInspectorDialog(QDialog):
         self._update_info()
         self._set_status(f"Calibrated: {cal.pixel_size_m * 1e6:.4f} µm/px.")
 
+    def _maybe_recalibrate_od(self) -> None:
+        """Re-derive the pixel size after an OD_c circle edit."""
+        od_mm = read_double(self.knownOdEdit)
+        if not math.isfinite(od_mm) or od_mm <= 0.0:
+            return
+        self._apply_known_od()
+
     # -- canvas interaction --------------------------------------------------
     def _on_tool(self, tool_id: int) -> None:
         modes = {
             0: "pan",
-            1: "bar",
-            2: "circle",
-            3: "drag",
-            4: "caliper",
-            5: "polygon",
+            1: "circle",
+            2: "drag",
+            3: "polygon",
+            4: "polygon",
         }
         self._mode = modes.get(tool_id, "pan")
+        if tool_id == 3:
+            self._draw_boundary = "cap_inner"
+        elif tool_id == 4:
+            self._draw_boundary = "cap_outer"
         self._clicks.clear()
         self._poly_clicks.clear()
-        self._caliper_p0 = None
-        self._caliper_p1 = None
         self._drag_key = None
         self._drag_poly = None
         self._drag_vertex = None
         self._drag_rim = False
+        self._selected_vertex = None
         if self._mode == "pan":
             self.navToolbar.pan()
         elif self.navToolbar.mode:
@@ -609,8 +580,10 @@ class SemInspectorDialog(QDialog):
         self._set_status(_MODE_HINTS.get(self._mode, ""))
 
     def keyPressEvent(self, event) -> None:
-        """Esc / Backspace undo a polygon vertex (Esc twice cancels)."""
-        if self._mode == "polygon" and event.key() in (
+        """Keyboard: Esc/Backspace undo or exit a trace, Enter closes,
+        Delete removes the selected vertex."""
+        key = event.key()
+        if self._mode == "polygon" and key in (
             Qt.Key.Key_Escape,
             Qt.Key.Key_Backspace,
         ):
@@ -619,9 +592,25 @@ class SemInspectorDialog(QDialog):
                 self._render()
                 event.accept()
                 return
-            if event.key() == Qt.Key.Key_Escape:
+            if key == Qt.Key.Key_Escape:
                 self.toolPan.setChecked(True)
                 self._on_tool(0)
+                event.accept()
+                return
+        if self._mode == "polygon" and key in (
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+        ):
+            self._finish_polygon()
+            event.accept()
+            return
+        if self._mode == "drag" and key in (
+            Qt.Key.Key_Delete,
+            Qt.Key.Key_Backspace,
+        ):
+            if self._remove_vertex(
+                self._selected_poly, self._selected_vertex
+            ):
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -637,57 +626,45 @@ class SemInspectorDialog(QDialog):
             self._finish_polygon()
             self._render()
             return
-        if (
-            self._mode == "polygon"
-            and button == 1
-            and getattr(event, "dblclick", False)
-        ):
-            # A double-click re-presses the last vertex: drop the
-            # duplicate before closing.
-            if self._poly_clicks:
-                self._poly_clicks.pop()
-            self._finish_polygon()
-            self._render()
-            return
         if button != 1:
+            if self._mode == "drag" and button == 3:
+                self._right_click_delete_vertex(x, y)
             return
-        if self._mode == "bar":
-            self._clicks.append((x, y))
-            if len(self._clicks) >= 2:
-                self._finish_scale_bar()
-            self._render()
-        elif self._mode == "circle":
+        if self._mode == "circle":
             self._clicks.append((x, y))
             if len(self._clicks) >= 3:
                 self._finish_circle(x, y)
             self._render()
         elif self._mode == "polygon":
+            # A double-click re-presses near the last vertex; it only
+            # appends, never closes (closing is an explicit action).
             near_start = (
                 len(self._poly_clicks) >= 3
-                and math.hypot(
-                    x - self._poly_clicks[0][0],
-                    y - self._poly_clicks[0][1],
-                )
-                < _VERTEX_GRAB_PX
+                and not getattr(event, "dblclick", False)
+                and self._screen_dist(x, y, *self._poly_clicks[0])
+                <= _VERTEX_GRAB_PX
             )
             if near_start:
                 self._finish_polygon()
             else:
                 self._poly_clicks.append((x, y))
             self._render()
-        elif self._mode == "caliper":
-            self._caliper_p0 = (x, y)
-            self._caliper_p1 = None
-            self._render()
         elif self._mode == "drag":
             vertex = self._nearest_polygon_vertex(x, y)
             if vertex is not None:
                 self._drag_poly, self._drag_vertex = vertex
-                self._selected_poly = vertex[0]
+                self._selected_poly, self._selected_vertex = vertex
+                self._render()
+                return
+            edge = self._nearest_polygon_edge(x, y)
+            if edge is not None:
+                self._insert_vertex(*edge)
                 return
             inside = self._polygon_at(x, y)
             if inside is not None:
                 self._selected_poly = inside
+                self._selected_vertex = None
+                self._render()
                 return
             circle = self._circle_grab(x, y)
             if circle is None:
@@ -698,17 +675,14 @@ class SemInspectorDialog(QDialog):
             self._drag_radius = circle.r
             self._drag_rim = (
                 abs(math.hypot(circle.xc - x, circle.yc - y) - circle.r)
-                <= _RIM_GRAB_PX
+                <= self._grab_data(_RIM_GRAB_PX)
             )
 
     def _on_motion(self, event) -> None:
         if event.xdata is None or event.ydata is None:
             return
         x, y = float(event.xdata), float(event.ydata)
-        if self._mode == "caliper" and self._caliper_p0 is not None:
-            self._caliper_p1 = (x, y)
-            self._render()
-        elif (
+        if (
             self._mode == "drag"
             and self._drag_poly is not None
             and self._drag_vertex is not None
@@ -744,9 +718,13 @@ class SemInspectorDialog(QDialog):
     def _on_release(self, event) -> None:
         if event.button != 1:
             return
-        if self._mode == "caliper" and self._caliper_p1 is not None:
-            self._run_caliper()
         if self._drag_poly is not None:
+            self._update_info()
+        if self._drag_key is not None:
+            if self._drag_key[0] == "od":
+                # An edited OD_c circle re-derives the pixel size when a
+                # known OD_c is entered.
+                self._maybe_recalibrate_od()
             self._update_info()
         self._drag_key = None
         self._drag_origin = None
@@ -754,22 +732,6 @@ class SemInspectorDialog(QDialog):
         self._drag_poly = None
         self._drag_vertex = None
         self._drag_rim = False
-
-    def _finish_scale_bar(self) -> None:
-        p0, p1 = self._clicks[0], self._clicks[1]
-        self._clicks.clear()
-        try:
-            length_m = read_double(self.barLengthEdit) * 1e-6
-            pxm = calibrate_from_scale_bar(p0, p1, length_m)
-        except ValueError as exc:
-            self._set_status(f"Scale-bar error: {exc}")
-            return
-        self._pixel_size_m = pxm
-        self._calibration = ScaleCalibration(
-            pxm, "scale_bar", "2-click scale bar"
-        )
-        self._update_info()
-        self._set_status(f"Calibrated: {pxm * 1e6:.4f} µm/px.")
 
     def _finish_circle(self, x: float, y: float) -> None:
         p0, p1, p2 = self._clicks[0], self._clicks[1], self._clicks[2]
@@ -799,6 +761,31 @@ class SemInspectorDialog(QDialog):
             )
         self._update_info()
         self._set_status(f"Installed {label} circle (r = {r:.1f} px).")
+        if kind == "od":
+            self._maybe_recalibrate_od()
+
+    # -- screen-pixel hit testing ---------------------------------------------
+    def _px_per_data(self) -> float:
+        """Screen pixels per data unit along x (robust fallback 1)."""
+        try:
+            p0 = self._ax.transData.transform((0.0, 0.0))
+            p1 = self._ax.transData.transform((1.0, 0.0))
+            scale = abs(float(p1[0]) - float(p0[0]))
+            if math.isfinite(scale) and scale > 1e-9:
+                return scale
+        except Exception:  # pragma: no cover - transform pre-layout
+            pass
+        return 1.0
+
+    def _grab_data(self, screen_px: float) -> float:
+        """A screen-pixel grab radius converted to data units."""
+        return screen_px / self._px_per_data()
+
+    def _screen_dist(
+        self, x0: float, y0: float, x1: float, y1: float
+    ) -> float:
+        """Distance between two data points measured in screen px."""
+        return math.hypot(x1 - x0, y1 - y0) * self._px_per_data()
 
     # -- polygons ---------------------------------------------------------------
     def _poly_centroid(self, poly: MeasuredPolygon) -> tuple[float, float]:
@@ -859,7 +846,7 @@ class SemInspectorDialog(QDialog):
         self, x: float, y: float
     ) -> tuple[int, int] | None:
         best: tuple[int, int] | None = None
-        best_d = _VERTEX_GRAB_PX
+        best_d = self._grab_data(_VERTEX_GRAB_PX)
         for pi, poly in enumerate(self._polygons):
             v = poly.vertices
             if v.shape[0] == 0:
@@ -870,6 +857,73 @@ class SemInspectorDialog(QDialog):
                 best_d = float(d[j])
                 best = (pi, j)
         return best
+
+    def _nearest_polygon_edge(
+        self, x: float, y: float
+    ) -> tuple[int, int, float, float] | None:
+        """Closest polygon edge within the insert radius.
+
+        Returns ``(poly_index, insert_before_vertex, px, py)`` where
+        ``(px, py)`` is the projected click point on the edge.
+        """
+        best: tuple[int, int, float, float] | None = None
+        best_d = _EDGE_GRAB_PX
+        for pi, poly in enumerate(self._polygons):
+            v = poly.vertices
+            if v.shape[0] < 3:
+                continue
+            for i in range(v.shape[0]):
+                j = (i + 1) % v.shape[0]
+                ax_, ay_ = float(v[i, 0]), float(v[i, 1])
+                bx, by = float(v[j, 0]), float(v[j, 1])
+                dx, dy = bx - ax_, by - ay_
+                len2 = dx * dx + dy * dy
+                if len2 <= 1e-12:
+                    continue
+                t = ((x - ax_) * dx + (y - ay_) * dy) / len2
+                t = min(1.0, max(0.0, t))
+                px, py = ax_ + t * dx, ay_ + t * dy
+                d = self._screen_dist(x, y, px, py)
+                if d < best_d:
+                    best_d = d
+                    best = (pi, j, px, py)
+        return best
+
+    def _insert_vertex(
+        self, pi: int, j: int, px: float, py: float
+    ) -> None:
+        """Insert a vertex at ``(px, py)`` before index ``j`` and drag
+        it right away."""
+        poly = self._polygons[pi]
+        verts = np.insert(poly.vertices, j, (px, py), axis=0)
+        self._polygons[pi] = replace(poly, vertices=verts)
+        self._drag_poly, self._drag_vertex = pi, j
+        self._selected_poly, self._selected_vertex = pi, j
+        self._render()
+        self._set_status(
+            "Vertex inserted on edge; drag to place it."
+        )
+
+    def _remove_vertex(self, pi: int | None, vi: int | None) -> bool:
+        """Delete vertex ``vi`` of polygon ``pi`` (kept >= 3 verts)."""
+        if pi is None or vi is None or pi >= len(self._polygons):
+            return False
+        poly = self._polygons[pi]
+        if poly.vertices.shape[0] <= 3:
+            self._set_status("Polygon needs at least 3 vertices.")
+            return False
+        verts = np.delete(poly.vertices, vi, axis=0)
+        self._polygons[pi] = replace(poly, vertices=verts)
+        self._selected_vertex = None
+        self._update_info()
+        self._render()
+        return True
+
+    def _right_click_delete_vertex(self, x: float, y: float) -> None:
+        vertex = self._nearest_polygon_vertex(x, y)
+        if vertex is None:
+            return
+        self._remove_vertex(vertex[0], vertex[1])
 
     def _polygon_at(self, x: float, y: float) -> int | None:
         for pi, poly in enumerate(self._polygons):
@@ -897,28 +951,20 @@ class SemInspectorDialog(QDialog):
             self._render()
             return
         ring = self.polyRingCombo.currentIndex() + 1
-        kind = (
-            "cap_inner"
-            if self.polyBoundaryCombo.currentIndex() == 0
-            else "cap_outer"
-        )
+        kind = self._draw_boundary
         index = sum(
             1 for p in self._polygons if p.ring == ring and p.kind == kind
         )
         self._polygons.append(
             MeasuredPolygon(kind, ring, index, np.asarray(clicks, float))
         )
-        if 1 <= ring <= 3:
-            # Tracing a polygon opts that ring into the payload; the
-            # user may still uncheck it manually afterwards.
-            self.applyRingDChecks[ring - 1].setChecked(True)
-            self.applyRingTChecks[ring - 1].setChecked(True)
-            self.nestedSpin.setValue(max(self.nestedSpin.value(), ring))
         self._selected_poly = len(self._polygons) - 1
+        self._selected_vertex = None
         self._update_info()
         self._render()
+        boundary = "Inner (ID)" if kind == "cap_inner" else "Outer (OD)"
         self._set_status(
-            f"Added {self.polyBoundaryCombo.currentText()} polygon for "
+            f"Added {boundary} polygon for "
             f"{self.polyRingCombo.currentText()} (tube {index + 1})."
         )
 
@@ -977,6 +1023,7 @@ class SemInspectorDialog(QDialog):
         else:
             self._polygons.pop(idx)
         self._selected_poly = None
+        self._selected_vertex = None
         self._reindex_polygons()
         self._update_info()
         self._render()
@@ -996,6 +1043,7 @@ class SemInspectorDialog(QDialog):
         before = len(self._polygons)
         self._polygons = [p for p in self._polygons if p.ring != ring]
         self._selected_poly = None
+        self._selected_vertex = None
         self._reindex_polygons()
         self._update_info()
         self._render()
@@ -1003,54 +1051,6 @@ class SemInspectorDialog(QDialog):
             f"Cleared {before - len(self._polygons)} polygon(s) "
             f"from ring {ring}."
         )
-
-    # -- caliper -----------------------------------------------------------------
-    def _run_caliper(self) -> None:
-        p0, p1 = self._caliper_p0, self._caliper_p1
-        if p0 is None or p1 is None:
-            return
-        if self._norm is None:
-            self._set_status("Caliper needs a loaded image.")
-            return
-        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-        length = math.hypot(dx, dy)
-        if length < 8.0:
-            return
-        profile = measure_wall_profile_subpixel(
-            self._norm, (p0[0], p0[1] - self._norm_y0), (dx, dy), length
-        )
-        self._plot_profile(profile)
-        if profile.thickness_px is None:
-            self._set_status("Caliper: no wall resolved along the drag.")
-            return
-        if self._pixel_size_m:
-            um = profile.thickness_px * self._pixel_size_m * 1e6
-            self._set_status(
-                f"Caliper: wall = {um:.3f} µm "
-                f"({profile.thickness_px:.2f} px)."
-            )
-        else:
-            self._set_status(
-                f"Caliper: wall = {profile.thickness_px:.2f} px."
-            )
-
-    def _plot_profile(self, profile) -> None:
-        self._prof_ax.clear()
-        self._prof_dax.clear()
-        s = profile.s
-        self._prof_ax.plot(s, profile.intensity, color=CYAN, lw=1.4)
-        self._prof_ax.set_ylabel("I(s)")
-        for edge in profile.edge_positions:
-            if math.isfinite(edge):
-                self._prof_ax.axvline(edge, color=PINK, lw=0.9, ls="--")
-        self._prof_dax.plot(s, profile.derivative, color=AMBER, lw=1.2)
-        self._prof_dax.set_ylabel("dI/ds")
-        self._prof_dax.set_xlabel("s (px)")
-        style_dark_figure(
-            self.profileFigure, [self._prof_ax, self._prof_dax]
-        )
-        self.profileFigure.tight_layout()
-        self.profileCanvas.draw_idle()
 
     # -- rendering -----------------------------------------------------------
     def _effective_circles(self) -> list[MeasuredCircle]:
@@ -1065,23 +1065,11 @@ class SemInspectorDialog(QDialog):
                 out.append(MeasuredCircle(c.kind, c.ring, c.azimuth, *ov))
         return out
 
-    def _nearest_circle(self, x: float, y: float) -> MeasuredCircle | None:
-        best = None
-        best_gap = 1e18
-        for c in self._effective_circles():
-            gap = abs(math.hypot(c.xc - x, c.yc - y) - c.r)
-            if gap < best_gap:
-                best_gap = gap
-                best = c
-        if best is None or best_gap > 15.0:
-            return None
-        return best
-
     def _circle_grab(self, x: float, y: float) -> MeasuredCircle | None:
-        """Circle to drag: near-rim (<12 px) or the containing circle."""
+        """Circle to drag: near-rim (<=12 screen px) or contained."""
         circles = self._effective_circles()
         best = None
-        best_gap = _RIM_GRAB_PX
+        best_gap = self._grab_data(_RIM_GRAB_PX)
         for c in circles:
             gap = abs(math.hypot(c.xc - x, c.yc - y) - c.r)
             if gap < best_gap:
@@ -1098,7 +1086,40 @@ class SemInspectorDialog(QDialog):
             return min(inside, key=lambda c: c.r)
         return None
 
+    def _reset_limits(self) -> None:
+        """Frame the image (or, without one, every circle / polygon)."""
+        if self._image is not None:
+            h, w = self._image.shape[:2]
+            self._ax.set_xlim(-0.5, w - 0.5)
+            self._ax.set_ylim(h - 0.5, -0.5)  # raster
+            return
+        circles = self._effective_circles()
+        if not circles and not self._polygons:
+            return
+        xs = [c.xc - c.r for c in circles]
+        xe = [c.xc + c.r for c in circles]
+        ys = [c.yc - c.r for c in circles]
+        ye = [c.yc + c.r for c in circles]
+        for v in (p.vertices for p in self._polygons):
+            xs.append(float(v[:, 0].min()))
+            xe.append(float(v[:, 0].max()))
+            ys.append(float(v[:, 1].min()))
+            ye.append(float(v[:, 1].max()))
+        pad = 10.0
+        self._ax.set_xlim(min(xs) - pad, max(xe) + pad)
+        self._ax.set_ylim(max(ye) + pad, min(ys) - pad)  # raster
+
+    def _reset_view(self) -> None:
+        """Restore the full-image view (Reset View button)."""
+        self._view_initialized = False
+        self._render()
+
     def _render(self) -> None:
+        prev_xlim = None
+        prev_ylim = None
+        if self._view_initialized:
+            prev_xlim = self._ax.get_xlim()
+            prev_ylim = self._ax.get_ylim()
         self._ax.clear()
         if self._image is not None:
             self._ax.imshow(
@@ -1131,6 +1152,15 @@ class SemInspectorDialog(QDialog):
                 closed[:, 0], closed[:, 1], "-", color=color, lw=lw
             )
             self._ax.plot(v[:, 0], v[:, 1], "o", color=color, ms=3.5)
+            if (
+                pi == self._selected_poly
+                and self._selected_vertex is not None
+                and 0 <= self._selected_vertex < v.shape[0]
+            ):
+                sv = v[self._selected_vertex]
+                self._ax.plot(
+                    [sv[0]], [sv[1]], "o", color=CYAN, ms=6.5, mew=1.2
+                )
         if self._poly_clicks:
             xs = [p[0] for p in self._poly_clicks]
             ys = [p[1] for p in self._poly_clicks]
@@ -1147,30 +1177,15 @@ class SemInspectorDialog(QDialog):
                 color=RED,
                 ms=9,
             )
-        if self._caliper_p0 is not None:
-            end = self._caliper_p1 or self._caliper_p0
-            self._ax.plot(
-                [self._caliper_p0[0], end[0]],
-                [self._caliper_p0[1], end[1]],
-                "-",
-                color=RED,
-                lw=1.4,
-            )
-        if self._image is None and (circles or self._polygons):
-            xs = [c.xc - c.r for c in circles]
-            xe = [c.xc + c.r for c in circles]
-            ys = [c.yc - c.r for c in circles]
-            ye = [c.yc + c.r for c in circles]
-            for v in (p.vertices for p in self._polygons):
-                xs.append(float(v[:, 0].min()))
-                xe.append(float(v[:, 0].max()))
-                ys.append(float(v[:, 1].min()))
-                ye.append(float(v[:, 1].max()))
-            pad = 10.0
-            self._ax.set_xlim(min(xs) - pad, max(xe) + pad)
-            self._ax.set_ylim(max(ye) + pad, min(ys) - pad)  # raster
         self._ax.set_aspect("equal")
         style_dark_figure(self.figure, [self._ax])
+        if prev_xlim is not None:
+            # Preserve the zoom / pan across every re-render.
+            self._ax.set_xlim(*prev_xlim)
+            self._ax.set_ylim(*prev_ylim)
+        elif self._image is not None or circles or self._polygons:
+            self._reset_limits()
+            self._view_initialized = True
         self.canvas.draw_idle()
 
     # -- info / payload --------------------------------------------------------
@@ -1188,16 +1203,17 @@ class SemInspectorDialog(QDialog):
                 f"({self._calibration.method})"
             )
         else:
-            lines.append(
-                "pixel size: not calibrated (scale bar or known OD_c)"
-            )
+            lines.append("pixel size: not calibrated (known OD_c)")
         if est is None:
             lines.append("analysis : none yet")
         else:
-            lines.append(f"OD       : {length(est.od_px)}")
-            lines.append(f"zeta     : {length(est.zeta_px)}")
-            if math.isfinite(est.d_core_px):
-                lines.append(f"D_core   : {length(est.d_core_px)}")
+            circles = self._effective_circles()
+            od_c = next((k for k in circles if k.kind == "od"), None)
+            ze = next((k for k in circles if k.kind == "zeta"), None)
+            od_px = 2.0 * od_c.r if od_c is not None else est.od_px
+            ze_px = 2.0 * ze.r if ze is not None else est.zeta_px
+            lines.append(f"OD       : {length(od_px)}")
+            lines.append(f"zeta     : {length(ze_px)}")
             lines.append(
                 f"n_cap    : {est.n_cap} "
                 f"(theta0 = {math.degrees(est.theta0_rad):.1f} deg)"
@@ -1229,6 +1245,7 @@ class SemInspectorDialog(QDialog):
             )
         else:
             self.pixelSizeLabel.setText("not calibrated")
+        self.exportSummaryLabel.setText("\n".join(self._export_lines()))
 
     def _ring_bore_px(self, ring: int) -> float | None:
         radii = [
@@ -1261,99 +1278,112 @@ class SemInspectorDialog(QDialog):
             return float(est.ring_wall_px[ring - 1])
         return None
 
-    def payload(self) -> SemApplyPayload:
-        """The checked measurements as a :class:`SemApplyPayload`."""
+    def _export_values(self) -> dict:
+        """Every exported value in SI metres (empty before analysis)."""
         est = self._estimate
         if est is None or not self._pixel_size_m:
-            return SemApplyPayload(stage=self._stage, nested=0)
+            return {}
         pxm = self._pixel_size_m
         circles = self._effective_circles()
-        od = None
-        if self.applyOdCheck.isChecked():
-            c = next((k for k in circles if k.kind == "od"), None)
-            od = (2.0 * c.r if c is not None else est.od_px) * pxm
+        od_c = next((k for k in circles if k.kind == "od"), None)
+        ze = next((k for k in circles if k.kind == "zeta"), None)
+        od = (2.0 * od_c.r if od_c is not None else est.od_px) * pxm
+        id_c = (2.0 * ze.r if ze is not None else est.zeta_px) * pxm
+        # D_core_c = ID_c - 2 * (d_1 + 2 * t_1) from the cap1
+        # effective bore + wall (polygon-first, circular fallback).
+        d1_px, t1_px = self._ring_polygon_metrics(1)
+        if d1_px is None:
+            d1_px = self._ring_bore_px(1)
+        if t1_px is None:
+            t1_px = self._ring_wall_px(1)
         d_core = None
-        if self.applyCoreCheck.isChecked():
-            # Polygon-first: the core inscribed in the ring-1 outer
-            # polygons; then the (possibly user-drawn) core circle;
-            # then the circular zeta - ring-1-outer estimate.
-            outer1 = [
-                p.vertices
-                for p in self._polygons
-                if p.ring == 1 and p.kind == "cap_outer"
-            ]
-            if outer1:
-                r_core = inscribed_core_circle(est.center_px, outer1)
-                if math.isfinite(r_core):
-                    d_core = 2.0 * r_core * pxm
-            if d_core is None:
-                core_c = next(
-                    (k for k in circles if k.kind == "core"), None
-                )
-                if core_c is not None:
-                    d_core = 2.0 * core_c.r * pxm
-            if d_core is None:
-                ze = next(
-                    (k for k in circles if k.kind == "zeta"), None
-                )
-                r1 = [
-                    k.r
-                    for k in circles
-                    if k.kind == "ring_outer" and k.ring == 1
-                ]
-                if ze is not None and r1:
-                    d_core = (
-                        2.0 * ze.r - 2.0 * float(np.mean(r1))
-                    ) * pxm
-                elif math.isfinite(est.d_core_px):
-                    d_core = est.d_core_px * pxm
-        n_cap = None
-        if self.applyNcapCheck.isChecked():
-            # >= 3 traced cap1 pairs override the count; fewer
-            # representative tubes keep the detected / hinted n_cap.
-            pairs1 = len(self._ring_pairs(1))
-            n_cap = pairs1 if pairs1 >= 3 else int(est.n_cap)
-        ring_bores: list[float] = []
-        ring_walls: list[float] = []
-        touched = 0
-        for i in range(3):
+        core_invalid = False
+        if id_c is not None and d1_px is not None and t1_px is not None:
+            core_m = id_c - 2.0 * (d1_px + 2.0 * t1_px) * pxm
+            if core_m > 0.0:
+                d_core = core_m
+            else:
+                core_invalid = True
+        # n_cap stays inherited from the Cane & Stack tab; only a
+        # >= 3-pair cap1 trace overrides the detected count.
+        pairs1 = len(self._ring_pairs(1))
+        if pairs1 >= 3:
+            n_cap: int | None = pairs1
+        elif self._n_cap is not None:
+            n_cap = int(self._n_cap)
+        else:
+            n_cap = int(est.n_cap)
+        ring_bore: list[float] = []
+        ring_wall: list[float] = []
+        for i in range(self._nested):
             # Polygon-first per ring, circular fallback when the ring
             # has no complete inner+outer polygon pair.
-            d_poly, t_poly = self._ring_polygon_metrics(i + 1)
-            bore = d_poly if d_poly is not None else self._ring_bore_px(
-                i + 1
+            d_px, t_px = self._ring_polygon_metrics(i + 1)
+            if d_px is None:
+                d_px = self._ring_bore_px(i + 1)
+            if t_px is None:
+                t_px = self._ring_wall_px(i + 1)
+            if d_px is not None and t_px is not None:
+                ring_bore.append(float(d_px) * pxm)
+                ring_wall.append(float(t_px) * pxm)
+        return {
+            "od": od,
+            "id_c": id_c,
+            "d_core": d_core,
+            "core_invalid": core_invalid,
+            "n_cap": n_cap,
+            "ring_bore": ring_bore,
+            "ring_wall": ring_wall,
+            "nested": len(ring_bore),
+        }
+
+    def _export_lines(self) -> list[str]:
+        """The read-only export summary (mm for cane, µm for fiber)."""
+        vals = self._export_values()
+        if not vals:
+            return [
+                "Not calibrated yet.",
+                "Enter the known OD_c and press Apply OD_c (step 1).",
+            ]
+        scale = 1e3 if self._stage == "cane" else 1e6
+        unit = "mm" if self._stage == "cane" else "µm"
+
+        def fmt(m: float | None) -> str:
+            return "--" if m is None else f"{m * scale:.4g} {unit}"
+
+        lines = [
+            f"OD_c     : {fmt(vals['od'])}",
+            f"ID_c     : {fmt(vals['id_c'])}",
+            f"D_core_c : {fmt(vals['d_core'])} (auto)",
+            f"n_cap    : {vals['n_cap']}",
+            f"nested   : {vals['nested']}",
+        ]
+        if vals["core_invalid"]:
+            lines.append("D_core_c invalid (<= 0): not exported.")
+        for i, (bore, wall) in enumerate(
+            zip(vals["ring_bore"], vals["ring_wall"], strict=True)
+        ):
+            od_ci = bore + 2.0 * wall
+            lines.append(
+                f"cap{i + 1}    : ID_c{i + 1} = {fmt(bore)}, "
+                f"t_c{i + 1} = {fmt(wall)}, OD_c{i + 1} = {fmt(od_ci)}"
             )
-            wall = t_poly if t_poly is not None else self._ring_wall_px(
-                i + 1
-            )
-            want_d = self.applyRingDChecks[i].isChecked()
-            want_t = self.applyRingTChecks[i].isChecked()
-            has_d = want_d and bore is not None
-            has_t = want_t and wall is not None
-            if has_d or has_t:
-                touched += 1
-                if has_d:
-                    ring_bores.append(float(bore) * pxm)
-                if has_t:
-                    ring_walls.append(float(wall) * pxm)
+        return lines
+
+    def payload(self) -> SemApplyPayload:
+        """All measured values as a :class:`SemApplyPayload`."""
+        vals = self._export_values()
+        if not vals:
+            return SemApplyPayload(stage=self._stage, nested=0)
         return SemApplyPayload(
             stage=self._stage,
-            od=od,
-            d_core=d_core,
-            n_cap=n_cap,
-            ring_bore=tuple(ring_bores),
-            ring_wall=tuple(ring_walls),
-            nested=touched,
+            od=vals["od"],
+            d_core=vals["d_core"],
+            n_cap=vals["n_cap"],
+            ring_bore=tuple(vals["ring_bore"]),
+            ring_wall=tuple(vals["ring_wall"]),
+            nested=vals["nested"],
         )
-
-    def _set_apply(self, walls_only: bool) -> None:
-        self.applyOdCheck.setChecked(not walls_only)
-        self.applyCoreCheck.setChecked(not walls_only)
-        self.applyNcapCheck.setChecked(not walls_only)
-        for check in self.applyRingDChecks:
-            check.setChecked(not walls_only)
-        for check in self.applyRingTChecks:
-            check.setChecked(True)
 
     def _set_status(self, text: str) -> None:
         self.statusLabel.setText(text)

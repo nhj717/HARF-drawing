@@ -1206,8 +1206,18 @@ class ScalingTab(QWidget):
             return
         from app.dialogs.sem_inspector import SemInspectorDialog
 
+        # Inherited state: ring count / capillary count / known OD_c.
+        known_od_mm = read_double(self.odcEdit)
+        od_arg = (
+            known_od_mm
+            if math.isfinite(known_od_mm) and known_od_mm > 0.0
+            else None
+        )
         dlg = SemInspectorDialog(
             image=image, calibration=calibration, stage=stage, rgb=rgb,
+            nested=self.nestedSpinBox.value(),
+            n_cap=self.ncapSpinBox.value(),
+            known_od_mm=od_arg,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
