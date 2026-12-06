@@ -15,6 +15,7 @@ handled cleanly (including empty INPUT_ERROR results).
 
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
@@ -99,7 +100,10 @@ class PlotCanvas(QWidget):
         layout.addWidget(self.toolbar, 0)
         layout.addWidget(self.canvas, 1)
         layout.addWidget(self.cursor_label, 0)
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
+        self._cleaned_up = False
+        self._mpl_cids: list[int] = [
+            self.canvas.mpl_connect("motion_notify_event", self._on_motion),
+        ]
         # One-time static layout (no tight_layout on every refresh) plus
         # render memoization / deferred rasterization for fast tab
         # switches with unchanged state.
@@ -110,6 +114,18 @@ class PlotCanvas(QWidget):
         self._last_result: SimulationResult | None = None
         self._dirty_draw = False
         self.clear("No data yet — run a computation.")
+
+    def cleanup(self) -> None:
+        """Disconnect Matplotlib callbacks and close the figure/canvas."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        for cid in self._mpl_cids:
+            self.canvas.mpl_disconnect(cid)
+        self._mpl_cids.clear()
+        self.figure.clear()
+        plt.close(self.figure)
+        self.canvas.close()
 
     # -- visibility / deferred raster --------------------------------------
     def showEvent(self, event) -> None:  # (Qt override)

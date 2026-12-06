@@ -5,7 +5,7 @@
 - `src/`: `models.py`, `expressions.py`, `materials.py`, `physics.py`, `solvers.py`, `scaling.py`, `sem_metrology.py`, `io_utils.py`.
 - `app/`: PySide6 + Matplotlib 6-tab GUI (`theme.py`, `main.py`, `main_window.py`, `workers.py`, `tabs/`, `widgets/`, `dialogs/`).
 - `doc/`: `Fibre_HARF.png`, `cane_scaling_guidelines.md`, `cane_scaling_regimes.png`.
-- `tests/`: `test_{invariants,expressions,physics,optimization,scaling,sem_metrology,safety,io,gui}.py`.
+- `tests/`: `conftest.py`, `test_{invariants,expressions,physics,optimization,scaling,sem_metrology,safety,io,gui,gui_scaling,gui_sem_inspector}.py`.
 - `data/`, `results/`: Raw simulation outputs (never read directly — invoke `data-inspector` skill).
 - Toolchain: `uv` (`Python >=3.12`, `numpy`, `scipy`, `pyside6`, `matplotlib`, `pytest`, `ruff`). Any `src/` edit requires `uv run pytest tests/test_invariants.py -x -q --tb=short` via `@verifier` + git checkpoint via `@git`.
 
@@ -29,7 +29,7 @@
 - `app/tabs/tab_scaling.py:1-979` — `ScalingTab` (`STAGE_ROWS` alias `:177-179`, feasibility badge grid `:305-312`, `Import SEM / Image…` hooks `:275-281,917-979`, `apply_sem_payload` selective SI write).
 - `app/dialogs/sem_inspector.py:1-780` & `app/dialogs/__init__.py:1-6` — `SemInspectorDialog` (`1120x760`, 5 canvas tools, live 1D profile inset, `"Wall t_i Only"` & selective apply checkboxes; minor cosmetic double-layout QSS notice at `:235`).
 - `doc/cane_scaling_guidelines.md:1-830` & `doc/cane_scaling_regimes.png` — scaling theory, Jasion/Sakr/Fokoua synthesis, worked examples, Excel anchor audit.
-- `tests/test_scaling.py:1-260`, `tests/test_sem_metrology.py:1-420`, `tests/test_gui.py:1204-1560`, `tests/test_invariants.py:38-48` — 213 passing tests.
+- `tests/test_scaling.py:1-260`, `tests/test_sem_metrology.py:1-634`, `tests/conftest.py:1-94`, `tests/test_gui.py:1-1494`, `tests/test_gui_scaling.py:1-1283`, `tests/test_gui_sem_inspector.py:1-590`, `tests/test_invariants.py:38-48` — 312 passing tests (`exit 0`).
 
 ## 3. Hard Invariants & Decisions
 - **Internal SI vs. UI Units:** All `src/` dataclasses/functions operate in SI (`m`, `m/s`, `Pa`, `N`, `K`); UI uses `mm` for Stack/Cane/Jacket, `µm` for Fiber stages, `mm/min` for feed $w_0$, and `m/min` ($60\,w_{\text{SI}}$) for draw speed $V_f$.

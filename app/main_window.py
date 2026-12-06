@@ -34,7 +34,9 @@ from app.tabs.tab_parameters import ParameterTab
 from app.tabs.tab_scaling import ScalingTab
 from app.theme import build_cyberpunk_qss, set_application_font
 from app.updater import get_app_version, resource_root
+from app.widgets.cross_section_canvas import CrossSectionCanvas
 from app.widgets.no_wheel import install_no_wheel_filter
+from app.widgets.plot_canvas import PlotCanvas
 from app.workers import OptimizationWorker, SimulationWorker
 from src.io_utils import (
     load_config_json,
@@ -618,4 +620,9 @@ class MainWindow(QMainWindow):
             self._autosave()
         self._autosave_timer.stop()
         self._disconnect_about_to_quit()
+        for canvas in (
+            *self.findChildren(PlotCanvas),
+            *self.findChildren(CrossSectionCanvas),
+        ):
+            canvas.cleanup()
         super().closeEvent(event)

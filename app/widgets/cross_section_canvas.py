@@ -29,6 +29,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
     NavigationToolbar2QT,
@@ -241,13 +242,30 @@ class CrossSectionCanvas(QWidget):
             lambda: self._zoom_center(_ZOOM_STEP)
         )
         self.resetBtn.clicked.connect(self.reset_view)
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
-        self.canvas.mpl_connect("scroll_event", self._on_scroll)
-        self.canvas.mpl_connect("button_press_event", self._on_button_press)
+        self._cleaned_up = False
+        self._mpl_cids: list[int] = [
+            self.canvas.mpl_connect("motion_notify_event", self._on_motion),
+            self.canvas.mpl_connect("scroll_event", self._on_scroll),
+            self.canvas.mpl_connect(
+                "button_press_event", self._on_button_press
+            ),
+        ]
         # Plain wheel in neutral mode must reach the enclosing
         # QScrollArea instead of being swallowed by the canvas.
         self.canvas.installEventFilter(self)
         self._draw_empty()
+
+    def cleanup(self) -> None:
+        """Disconnect Matplotlib callbacks and close the figure/canvas."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        for cid in self._mpl_cids:
+            self.canvas.mpl_disconnect(cid)
+        self._mpl_cids.clear()
+        self.figure.clear()
+        plt.close(self.figure)
+        self.canvas.close()
 
     def _apply_limits(
         self, x0: float, x1: float, y0: float, y1: float

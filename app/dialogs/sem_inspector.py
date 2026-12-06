@@ -40,6 +40,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
+import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
@@ -229,6 +230,8 @@ class SemInspectorDialog(QDialog):
         # Zoom / pan is preserved across renders once content is shown;
         # only the initial layout or Reset View re-frame the canvas.
         self._view_initialized = False
+        self._cleaned_up = False
+        self._mpl_cids: list[int] = []
         self._build_ui()
         if self._image is not None:
             self._detect()
@@ -432,9 +435,31 @@ class SemInspectorDialog(QDialog):
         self.clearRingButton.clicked.connect(self._clear_ring)
         self.applyButton.clicked.connect(self.accept)
         self.buttonBox.rejected.connect(self.reject)
-        self.canvas.mpl_connect("button_press_event", self._on_press)
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
-        self.canvas.mpl_connect("button_release_event", self._on_release)
+        self._mpl_cids = [
+            self.canvas.mpl_connect("button_press_event", self._on_press),
+            self.canvas.mpl_connect("motion_notify_event", self._on_motion),
+            self.canvas.mpl_connect("button_release_event", self._on_release),
+        ]
+
+    def cleanup(self) -> None:
+        """Disconnect Matplotlib callbacks and close the figure/canvas."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        for cid in self._mpl_cids:
+            self.canvas.mpl_disconnect(cid)
+        self._mpl_cids.clear()
+        self.figure.clear()
+        plt.close(self.figure)
+        self.canvas.close()
+
+    def done(self, result: int) -> None:  # (Qt override)
+        self.cleanup()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # (Qt override)
+        self.cleanup()
+        super().closeEvent(event)
 
     # -- analysis ------------------------------------------------------------
     def _polarity(self) -> Polarity:
