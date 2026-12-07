@@ -349,24 +349,205 @@ def test_sem_inspector_circle_targets_and_drag(qapp) -> None:
         p_od = dlg.payload()
         assert p_od.od == pytest.approx(600.0 * pxm, rel=1e-3)
 
-        # ID_c: a rim drag grows the zeta circle, moving D_core_c
+        # ID_c: a 3-point circumcircle at radius 250 px updates D_core_c
         # (= ID_c - 2 * (d_1 + 2 * t_1)) by twice the radial change, and
-        # refreshes exportSummaryLabel live on release.
+        # refreshes exportSummaryLabel live.
         p_before = dlg.payload()
         summary_before = dlg.exportSummaryLabel.text()
         assert p_before.d_core is not None
+        ze0 = next(c for c in dlg._effective_circles() if c.kind == "zeta")
+        dlg.circleTargetCombo.setCurrentText("ID_c")
+        dlg.toolCircle.click()
+        for th in (0.5, 2.6, 4.7):
+            dlg._on_press(_mpl_event(
+                512.0 + 250.0 * math.cos(th), 512.0 + 250.0 * math.sin(th)
+            ))
         ze = next(c for c in dlg._effective_circles() if c.kind == "zeta")
+        assert ze.r == pytest.approx(250.0, rel=1e-3)
+        p_id = dlg.payload()
+        assert p_id.d_core == pytest.approx(
+            p_before.d_core - 2.0 * (ze0.r - 250.0) * pxm, rel=1e-3
+        )
+        assert dlg.exportSummaryLabel.text() != summary_before
+
+        # Edit / Add / Delete cannot select or drag the cane circles:
+        # clicking or dragging on the ID_c rim / interior leaves both
+        # OD_c and ID_c completely unchanged.
+        circles_before = [
+            (c.kind, c.xc, c.yc, c.r) for c in dlg._effective_circles()
+        ]
         dlg.toolDrag.click()
         dlg._on_press(_mpl_event(ze.xc + ze.r, ze.yc))
         dlg._on_motion(_mpl_event(ze.xc + ze.r + 40.0, ze.yc))
         dlg._on_release(_mpl_event(0.0, 0.0))
-        p_drag = dlg.payload()
-        assert p_drag.d_core == pytest.approx(
-            p_before.d_core + 80.0 * pxm, rel=1e-3
-        )
-        assert dlg.exportSummaryLabel.text() != summary_before
+        dlg._on_press(_mpl_event(ze.xc + 10.0, ze.yc + 10.0))
+        dlg._on_motion(_mpl_event(ze.xc - 30.0, ze.yc - 20.0))
+        dlg._on_release(_mpl_event(0.0, 0.0))
+        assert [
+            (c.kind, c.xc, c.yc, c.r) for c in dlg._effective_circles()
+        ] == circles_before
+        p_locked = dlg.payload()
+        assert p_locked.od == pytest.approx(600.0 * pxm, rel=1e-3)
+        assert p_locked.d_core == pytest.approx(p_id.d_core, rel=1e-9)
     finally:
         cleanup_widget(qapp, dlg)
+
+
+def test_sem_inspector_ctrl_z_undo(qapp) -> None:
+    """Ctrl+Z steps back across polygon clicks, finished polygons,
+    vertex drag / insert / delete, Delete Cap, Clear Ring, Circle
+    (3 pt) and Auto Select while preserving xlim / ylim."""
+    img = _sem_two_ring_image()
+    dlg = SemInspectorDialog(
+        image=img, calibration=ScaleCalibration(2e-6), stage="cane",
+        nested=1,
+    )
+    try:
+        dlg.knownOdEdit.setText("0")
+        cx, cy = 512.0 + 215.0, 512.0
+        dlg._ax.set_xlim(cx - 150.0, cx + 150.0)
+        dlg._ax.set_ylim(cy + 150.0, cy - 150.0)
+        xlim = dlg._ax.get_xlim()
+        ylim = dlg._ax.get_ylim()
+
+        # Every trace click and the finish push an undo snapshot.
+        dlg.polyRingCombo.setCurrentText("cap1")
+        dlg.traceInnerButton.click()
+        for k in range(4):
+            th = 0.5 + k * math.pi / 2
+            dlg._on_press(_mpl_event(
+                cx + 85.0 * math.cos(th), cy + 85.0 * math.sin(th)
+            ))
+        assert len(dlg._poly_clicks) == 4
+        assert len(dlg._undo_stack) == 4
+        dlg.finishPolyButton.click()
+        assert len(dlg._polygons) == 1
+        assert len(dlg._undo_stack) == 5
+
+        # A vertex click without motion pushes nothing; a real drag
+        # pushes exactly one snapshot on release.
+        v0 = dlg._polygons[0].vertices[0].copy()
+        dlg.toolDrag.click()
+        dlg._on_press(_mpl_event(v0[0], v0[1]))
+        dlg._on_release(_mpl_event(0.0, 0.0))
+        assert len(dlg._undo_stack) == 5
+        dlg._on_press(_mpl_event(v0[0], v0[1]))
+        dlg._on_motion(_mpl_event(v0[0] + 25.0, v0[1] - 10.0))
+        dlg._on_release(_mpl_event(0.0, 0.0))
+        assert dlg._polygons[0].vertices[0][0] == pytest.approx(v0[0] + 25.0)
+        assert len(dlg._undo_stack) == 6
+
+        # An edge click inserts a vertex (its immediate drag shares the
+        # insert snapshot); the Delete key removes a vertex again.
+        v0b = dlg._polygons[0].vertices[0].copy()
+        v1 = dlg._polygons[0].vertices[1].copy()
+        mid = (v0b + v1) / 2.0
+        offset_data = 4.0 / dlg._px_per_data()
+        dlg._on_press(_mpl_event(mid[0] + offset_data, mid[1]))
+        dlg._on_motion(_mpl_event(mid[0] + 5.0, mid[1] + 5.0))
+        dlg._on_release(_mpl_event(0.0, 0.0))
+        assert dlg._polygons[0].vertices.shape[0] == 5
+        assert len(dlg._undo_stack) == 7
+        vsel = dlg._polygons[0].vertices[1].copy()
+        dlg._on_press(_mpl_event(vsel[0], vsel[1]))
+        dlg._on_release(_mpl_event(0.0, 0.0))
+        dlg.keyPressEvent(SimpleNamespace(
+            key=lambda: Qt.Key.Key_Delete, accept=lambda: None
+        ))
+        assert dlg._polygons[0].vertices.shape[0] == 4
+        assert len(dlg._undo_stack) == 8
+
+        # Ctrl+Z (via keyPressEvent) undoes the vertex delete ...
+        dlg.keyPressEvent(SimpleNamespace(
+            key=lambda: Qt.Key.Key_Z,
+            modifiers=lambda: Qt.KeyboardModifier.ControlModifier,
+            accept=lambda: None,
+        ))
+        assert dlg._polygons[0].vertices.shape[0] == 5
+        # ... then the insert, the drag and the finished polygon.
+        dlg.undo()
+        assert dlg._polygons[0].vertices.shape[0] == 4
+        assert dlg._polygons[0].vertices[0][0] == pytest.approx(v0[0] + 25.0)
+        dlg.undo()
+        assert dlg._polygons[0].vertices[0][0] == pytest.approx(v0[0])
+        dlg.undo()
+        assert not dlg._polygons
+        assert len(dlg._poly_clicks) == 4
+        # ... and finally the clicks themselves, one by one.
+        for expected in (3, 2, 1, 0):
+            dlg.undo()
+            assert len(dlg._poly_clicks) == expected
+        assert not dlg._undo_stack
+
+        # Delete Cap and Clear Ring are undoable, too.
+        dlg.traceInnerButton.click()
+        for k in range(4):
+            th = 0.5 + k * math.pi / 2
+            dlg._on_press(_mpl_event(
+                cx + 85.0 * math.cos(th), cy + 85.0 * math.sin(th)
+            ))
+        dlg.finishPolyButton.click()
+        assert len(dlg._polygons) == 1
+        dlg.deletePolyButton.click()
+        assert not dlg._polygons
+        dlg.undo()
+        assert len(dlg._polygons) == 1
+        dlg.clearRingButton.click()
+        assert not dlg._polygons
+        dlg.undo()
+        assert len(dlg._polygons) == 1
+
+        # Circle (3 pt): every click and the finished circle undo.
+        dlg.circleTargetCombo.setCurrentText("ID_c")
+        dlg.toolCircle.click()
+        for th in (0.5, 2.6, 4.7):
+            dlg._on_press(_mpl_event(
+                512.0 + 250.0 * math.cos(th), 512.0 + 250.0 * math.sin(th)
+            ))
+        ze = next(c for c in dlg._effective_circles() if c.kind == "zeta")
+        assert ze.r == pytest.approx(250.0, rel=1e-3)
+        dlg.undo()
+        ze = next(c for c in dlg._effective_circles() if c.kind == "zeta")
+        assert ze.r == pytest.approx(320.0, rel=0.02)
+        for _ in range(3):
+            dlg.undo()
+        assert not dlg._clicks
+        # Zoom is preserved across every undo.
+        assert dlg._ax.get_xlim() == xlim
+        assert dlg._ax.get_ylim() == ylim
+    finally:
+        cleanup_widget(qapp, dlg)
+
+    # Auto Select is undoable back to the pre-analysis state.
+    ref = Path(__file__).resolve().parents[1] / "reference" / "cane_image.png"
+    if not ref.is_file():
+        pytest.skip("reference/cane_image.png not available")
+    rgb = load_microscope_rgb(ref)
+    dlg2 = SemInspectorDialog(image=None, rgb=rgb, stage="cane")
+    try:
+        info_before = dlg2.infoLabel.text()
+        assert dlg2._estimate is None
+        dlg2.autoSelectButton.click()
+        assert dlg2._polygons
+        assert dlg2._estimate is not None
+        assert dlg2.infoLabel.text() != info_before
+        dlg2._ax.set_xlim(100.0, 400.0)
+        dlg2._ax.set_ylim(500.0, 200.0)
+        xlim2 = dlg2._ax.get_xlim()
+        ylim2 = dlg2._ax.get_ylim()
+        dlg2.keyPressEvent(SimpleNamespace(
+            key=lambda: Qt.Key.Key_Z,
+            modifiers=lambda: Qt.KeyboardModifier.ControlModifier,
+            accept=lambda: None,
+        ))
+        assert dlg2._estimate is None
+        assert not dlg2._polygons
+        assert not dlg2._undo_stack
+        assert dlg2.infoLabel.text() == info_before
+        assert dlg2._ax.get_xlim() == xlim2
+        assert dlg2._ax.get_ylim() == ylim2
+    finally:
+        cleanup_widget(qapp, dlg2)
 
 
 def test_sem_inspector_polygon_draw_drag_delete(qapp) -> None:

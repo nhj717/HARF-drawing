@@ -167,12 +167,15 @@ _FLAGS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _form_box(title: str, rows: list[tuple[str, QWidget]]) -> QGroupBox:
+def _form_box(
+    title: str, rows: list[tuple[str | QWidget, QWidget]]
+) -> QGroupBox:
     """A titled group box with a two-column label / widget grid."""
     box = QGroupBox(title)
     layout = QGridLayout(box)
     for r, (label, widget) in enumerate(rows):
-        layout.addWidget(QLabel(label), r, 0)
+        label_widget = label if isinstance(label, QWidget) else QLabel(label)
+        layout.addWidget(label_widget, r, 0)
         layout.addWidget(widget, r, 1)
     layout.setColumnStretch(1, 1)
     return box
@@ -401,6 +404,7 @@ class ScalingTab(QWidget):
             "Load a cane cross-section micrograph, estimate its "
             "geometry and apply it to this tab"
         )
+        self.importCaneSemLabel = QLabel("SEM import")
 
         # -- back-calc / stack widgets ---------------------------------------
         # Back-calculation always runs the FIXED_JACKET sub-mode
@@ -534,7 +538,7 @@ class ScalingTab(QWidget):
         for i in range(MAX_NESTED_RINGS):
             cane_rows.append((f"d_c,{i + 1}", self.dcEdits[i]))
             cane_rows.append((f"t_c,{i + 1}", self.tcEdits[i]))
-        cane_rows.append(("SEM import", self.importCaneSemButton))
+        cane_rows.append((self.importCaneSemLabel, self.importCaneSemButton))
         factors_rows: list[tuple[str, QWidget]] = [
             ("S_j", _slider_edit_row(self.sjSlider, self.sjEdit)),
             ("S_ie", _slider_edit_row(self.sieSlider, self.sieEdit)),
@@ -810,6 +814,10 @@ class ScalingTab(QWidget):
         for widget in (self.sjSlider, self.sjEdit):
             widget.setEnabled(not backcalc)
             widget.setToolTip(tooltip)
+        # Back-calc targets the fiber, so importing a cane micrograph
+        # is meaningless there: hide the whole SEM import row.
+        for widget in (self.importCaneSemButton, self.importCaneSemLabel):
+            widget.setVisible(not backcalc)
 
     def _refresh_titles(self) -> None:
         """Fixed per-section units: cane/jacket/stack in mm, fiber in µm."""

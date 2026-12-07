@@ -8,8 +8,9 @@ workflow:
 
 * **1. Calibration (OD_c)** -- enter the known cane outer diameter
   and press ``Apply OD_c`` to derive the pixel size from the fitted
-  ``OD_c`` circle; editing the ``OD_c`` circle re-calibrates
-  automatically while a valid known ``OD_c`` is entered.
+  ``OD_c`` circle; installing a new ``OD_c`` circle via ``Circle
+  (3 pt)`` re-calibrates automatically while a valid known ``OD_c``
+  is entered.
 * **2. Cane circles** -- ``Auto Select All`` runs the
   annotation-aware polygon pipeline (:func:`estimate_cane_polygons`),
   ``Circle (3 pt)`` installs a circumcircle as the selected target
@@ -20,7 +21,9 @@ workflow:
   (``cap1..cap{nested}``); close via the start vertex, right-click,
   ``Enter`` or ``Finish Polygon`` (``Esc`` / ``Backspace`` undo).
   ``Edit / Add / Delete`` drags vertices, inserts vertices on edge
-  clicks and deletes them again (right-click or ``Del``).
+  clicks and deletes them again (right-click or ``Del``); the cane
+  circles are locked there.  ``Ctrl+Z`` steps back through every
+  canvas edit.
 * **4. Export** -- every exported value is shown in the read-only
   summary and pushed to the Cane & Stack tab with a single
   ``Apply to Cane Tab``.
@@ -49,7 +52,7 @@ from matplotlib.backends.backend_qtagg import (
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
 from PySide6.QtCore import QLocale, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -60,6 +63,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -119,11 +123,12 @@ _MODE_HINTS = {
     "(Esc / Backspace undo).",
 }
 
-# Vertex grab radius (screen px), edge-insert radius (screen px) and
-# circle rim grab radius (screen px).
+# Vertex grab radius (screen px) and edge-insert radius (screen px).
 _VERTEX_GRAB_PX = 10.0
 _EDGE_GRAB_PX = 8.0
-_RIM_GRAB_PX = 12.0
+
+# Maximum Ctrl+Z undo steps kept per dialog.
+_UNDO_STACK_CAP = 50
 
 
 @dataclass(frozen=True)
@@ -217,13 +222,14 @@ class SemInspectorDialog(QDialog):
         self._selected_vertex: int | None = None
         self._last_click: tuple[float, float] | None = None
         self._clicks: list[tuple[float, float]] = []
-        self._drag_key: tuple[str, int, int] | None = None
-        self._drag_origin: tuple[float, float] | None = None
-        self._drag_center: tuple[float, float] | None = None
-        self._drag_radius = 0.0
-        self._drag_rim = False
         self._drag_poly: int | None = None
         self._drag_vertex: int | None = None
+        # Pre-drag snapshot + original vertex for the undo-on-release
+        # (pushed only when the vertex actually moved).
+        self._drag_undo: dict[str, object] | None = None
+        self._drag_start: tuple[float, float] | None = None
+        # Bounded Ctrl+Z history for every canvas mutation.
+        self._undo_stack: list[dict[str, object]] = []
         self._mode = "pan"
         # Boundary traced by the Trace Inner / Trace Outer buttons.
         self._draw_boundary = "cap_inner"
@@ -262,8 +268,8 @@ class SemInspectorDialog(QDialog):
             tuple(label for label, _kind in _CIRCLE_TARGETS)
         )
         self.circleTargetCombo.setToolTip(
-            "Circular target installed by Circle (3 pt) and rim-dragged "
-            "by Edit / Add / Delete"
+            "Circular target installed by Circle (3 pt); the cane "
+            "circles are locked against Edit / Add / Delete drags"
         )
         self._tool_group = QButtonGroup(self)
         for btn, tid in (
@@ -440,6 +446,10 @@ class SemInspectorDialog(QDialog):
             self.canvas.mpl_connect("motion_notify_event", self._on_motion),
             self.canvas.mpl_connect("button_release_event", self._on_release),
         ]
+        self._undo_shortcut = QShortcut(
+            QKeySequence.StandardKey.Undo, self
+        )
+        self._undo_shortcut.activated.connect(self._on_undo)
 
     def cleanup(self) -> None:
         """Disconnect Matplotlib callbacks and close the figure/canvas."""
@@ -513,6 +523,7 @@ class SemInspectorDialog(QDialog):
         except ValueError as exc:
             self._set_status(f"Auto Select failed: {exc}")
             return
+        self._push_undo()
         self.set_analysis(est, self._calibration)
         self._set_status(
             f"Auto Select: {len(est.capillary_pairs)} capillary "
@@ -562,6 +573,7 @@ class SemInspectorDialog(QDialog):
         except ValueError as exc:
             self._set_status(f"Known OD_c error: {exc}")
             return
+        self._push_undo()
         self._pixel_size_m = cal.pixel_size_m
         self._calibration = cal
         self._update_info()
@@ -590,10 +602,10 @@ class SemInspectorDialog(QDialog):
             self._draw_boundary = "cap_outer"
         self._clicks.clear()
         self._poly_clicks.clear()
-        self._drag_key = None
         self._drag_poly = None
         self._drag_vertex = None
-        self._drag_rim = False
+        self._drag_undo = None
+        self._drag_start = None
         self._selected_vertex = None
         if self._mode == "pan":
             self.navToolbar.pan()
@@ -605,9 +617,16 @@ class SemInspectorDialog(QDialog):
         self._set_status(_MODE_HINTS.get(self._mode, ""))
 
     def keyPressEvent(self, event) -> None:
-        """Keyboard: Esc/Backspace undo or exit a trace, Enter closes,
-        Delete removes the selected vertex."""
+        """Keyboard: Ctrl+Z undoes, Esc/Backspace undo or exit a
+        trace, Enter closes, Delete removes the selected vertex."""
         key = event.key()
+        mods = getattr(
+            event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier
+        )()
+        if key == Qt.Key.Key_Z and mods & Qt.KeyboardModifier.ControlModifier:
+            self._on_undo()
+            event.accept()
+            return
         if self._mode == "polygon" and key in (
             Qt.Key.Key_Escape,
             Qt.Key.Key_Backspace,
@@ -640,6 +659,83 @@ class SemInspectorDialog(QDialog):
                 return
         super().keyPressEvent(event)
 
+    # -- undo ------------------------------------------------------------------
+    def _snapshot_state(self) -> dict[str, object]:
+        """Deep-enough copy of every canvas state the undo restores."""
+        return {
+            "polygons": [
+                replace(p, vertices=np.array(p.vertices, copy=True))
+                for p in self._polygons
+            ],
+            "overrides": dict(self._overrides),
+            "added_circles": list(self._added_circles),
+            "clicks": list(self._clicks),
+            "poly_clicks": list(self._poly_clicks),
+            "selected_poly": self._selected_poly,
+            "selected_vertex": self._selected_vertex,
+            "pixel_size_m": self._pixel_size_m,
+            "calibration": self._calibration,
+            "estimate": self._estimate,
+            "mode": self._mode,
+            "draw_boundary": self._draw_boundary,
+        }
+
+    def _push_undo(self, snapshot: dict[str, object] | None = None) -> None:
+        """Append a snapshot (pre-mutation by default) to the undo stack."""
+        self._undo_stack.append(
+            snapshot if snapshot is not None else self._snapshot_state()
+        )
+        if len(self._undo_stack) > _UNDO_STACK_CAP:
+            del self._undo_stack[: len(self._undo_stack) - _UNDO_STACK_CAP]
+
+    def _restore_snapshot(self, snap: dict[str, object]) -> None:
+        """Reinstall a snapshot, keeping the current zoom / pan."""
+        self._polygons = [
+            replace(p, vertices=np.array(p.vertices, copy=True))
+            for p in snap["polygons"]
+        ]
+        self._overrides = dict(snap["overrides"])
+        self._added_circles = list(snap["added_circles"])
+        self._clicks = list(snap["clicks"])
+        self._poly_clicks = list(snap["poly_clicks"])
+        self._selected_poly = snap["selected_poly"]
+        self._selected_vertex = snap["selected_vertex"]
+        self._pixel_size_m = snap["pixel_size_m"]
+        self._calibration = snap["calibration"]
+        self._estimate = snap["estimate"]
+        self._mode = snap["mode"]
+        self._draw_boundary = snap["draw_boundary"]
+        tool_ids = {"pan": 0, "circle": 1, "drag": 2, "polygon": 3}
+        btn = self._tool_group.button(tool_ids.get(self._mode, 0))
+        if btn is not None:
+            btn.setChecked(True)
+        if self._mode != "pan" and self.navToolbar.mode:
+            toolbar_mode = self.navToolbar.mode
+            if toolbar_mode.startswith("pan"):
+                self.navToolbar.pan()
+            elif toolbar_mode.startswith("zoom"):
+                self.navToolbar.zoom()
+        self._update_info()
+        self._render()
+
+    def undo(self) -> None:
+        """Step the canvas back to the previous undo snapshot."""
+        if not self._undo_stack:
+            self._set_status("Nothing to undo.")
+            return
+        self._restore_snapshot(self._undo_stack.pop())
+        self._set_status(
+            f"Undo: {len(self._undo_stack)} step(s) remaining."
+        )
+
+    def _on_undo(self) -> None:
+        """Ctrl+Z: undo line edits first, then the canvas state."""
+        focus = self.focusWidget()
+        if isinstance(focus, QLineEdit) and focus.isUndoAvailable():
+            focus.undo()
+            return
+        self.undo()
+
     def _on_press(self, event) -> None:
         if event.xdata is None or event.ydata is None:
             return
@@ -656,6 +752,7 @@ class SemInspectorDialog(QDialog):
                 self._right_click_delete_vertex(x, y)
             return
         if self._mode == "circle":
+            self._push_undo()
             self._clicks.append((x, y))
             if len(self._clicks) >= 3:
                 self._finish_circle(x, y)
@@ -672,6 +769,7 @@ class SemInspectorDialog(QDialog):
             if near_start:
                 self._finish_polygon()
             else:
+                self._push_undo()
                 self._poly_clicks.append((x, y))
             self._render()
         elif self._mode == "drag":
@@ -679,6 +777,14 @@ class SemInspectorDialog(QDialog):
             if vertex is not None:
                 self._drag_poly, self._drag_vertex = vertex
                 self._selected_poly, self._selected_vertex = vertex
+                # Snapshot the pre-drag state; it is only pushed to
+                # the undo stack on release if the vertex moved.
+                self._drag_undo = self._snapshot_state()
+                verts = self._polygons[vertex[0]].vertices
+                self._drag_start = (
+                    float(verts[vertex[1], 0]),
+                    float(verts[vertex[1], 1]),
+                )
                 self._render()
                 return
             edge = self._nearest_polygon_edge(x, y)
@@ -691,17 +797,8 @@ class SemInspectorDialog(QDialog):
                 self._selected_vertex = None
                 self._render()
                 return
-            circle = self._circle_grab(x, y)
-            if circle is None:
-                return
-            self._drag_key = (circle.kind, circle.ring, circle.azimuth)
-            self._drag_origin = (x, y)
-            self._drag_center = (circle.xc, circle.yc)
-            self._drag_radius = circle.r
-            self._drag_rim = (
-                abs(math.hypot(circle.xc - x, circle.yc - y) - circle.r)
-                <= self._grab_data(_RIM_GRAB_PX)
-            )
+            # Cane circles (OD_c / ID_c) are locked in Edit mode: only
+            # Circle (3 pt) and Auto Select can set or re-fit them.
 
     def _on_motion(self, event) -> None:
         if event.xdata is None or event.ydata is None:
@@ -716,49 +813,39 @@ class SemInspectorDialog(QDialog):
             verts[self._drag_vertex, 0] = x
             verts[self._drag_vertex, 1] = y
             self._render()
-        elif (
-            self._mode == "drag"
-            and self._drag_key is not None
-            and self._drag_center is not None
-        ):
-            if self._drag_rim:
-                radius = math.hypot(
-                    x - self._drag_center[0], y - self._drag_center[1]
-                )
-                self._overrides[self._drag_key] = (
-                    self._drag_center[0],
-                    self._drag_center[1],
-                    radius,
-                )
-            elif self._drag_origin is not None:
-                dx = x - self._drag_origin[0]
-                dy = y - self._drag_origin[1]
-                self._overrides[self._drag_key] = (
-                    self._drag_center[0] + dx,
-                    self._drag_center[1] + dy,
-                    self._drag_radius,
-                )
-            self._render()
 
     def _on_release(self, event) -> None:
         if event.button != 1:
             return
         if self._drag_poly is not None:
+            moved = False
+            if (
+                self._drag_undo is not None
+                and self._drag_start is not None
+                and self._drag_vertex is not None
+                and self._drag_poly < len(self._polygons)
+                and self._drag_vertex
+                < self._polygons[self._drag_poly].vertices.shape[0]
+            ):
+                v = self._polygons[self._drag_poly].vertices[
+                    self._drag_vertex
+                ]
+                moved = (
+                    float(v[0]) != self._drag_start[0]
+                    or float(v[1]) != self._drag_start[1]
+                )
+            if moved:
+                self._push_undo(self._drag_undo)
             self._update_info()
-        if self._drag_key is not None:
-            if self._drag_key[0] == "od":
-                # An edited OD_c circle re-derives the pixel size when a
-                # known OD_c is entered.
-                self._maybe_recalibrate_od()
-            self._update_info()
-        self._drag_key = None
-        self._drag_origin = None
-        self._drag_center = None
+        self._drag_undo = None
+        self._drag_start = None
         self._drag_poly = None
         self._drag_vertex = None
-        self._drag_rim = False
 
     def _finish_circle(self, x: float, y: float) -> None:
+        # Snapshot BEFORE clearing the 3-point clicks so undo
+        # restores the pre-finish circle state.
+        snap = self._snapshot_state()
         p0, p1, p2 = self._clicks[0], self._clicks[1], self._clicks[2]
         self._clicks.clear()
         label = self.circleTargetCombo.currentText()
@@ -771,6 +858,7 @@ class SemInspectorDialog(QDialog):
         existing = next(
             (c for c in self._effective_circles() if c.kind == kind), None
         )
+        self._push_undo(snap)
         if existing is not None:
             self._overrides[(kind, existing.ring, existing.azimuth)] = (
                 xc,
@@ -920,10 +1008,15 @@ class SemInspectorDialog(QDialog):
         """Insert a vertex at ``(px, py)`` before index ``j`` and drag
         it right away."""
         poly = self._polygons[pi]
+        self._push_undo()
         verts = np.insert(poly.vertices, j, (px, py), axis=0)
         self._polygons[pi] = replace(poly, vertices=verts)
         self._drag_poly, self._drag_vertex = pi, j
         self._selected_poly, self._selected_vertex = pi, j
+        # The insert is one undo step: the immediate drag of the new
+        # vertex does not push a second snapshot.
+        self._drag_undo = None
+        self._drag_start = None
         self._render()
         self._set_status(
             "Vertex inserted on edge; drag to place it."
@@ -937,6 +1030,7 @@ class SemInspectorDialog(QDialog):
         if poly.vertices.shape[0] <= 3:
             self._set_status("Polygon needs at least 3 vertices.")
             return False
+        self._push_undo()
         verts = np.delete(poly.vertices, vi, axis=0)
         self._polygons[pi] = replace(poly, vertices=verts)
         self._selected_vertex = None
@@ -969,6 +1063,9 @@ class SemInspectorDialog(QDialog):
 
     def _finish_polygon(self) -> None:
         """Close the in-progress polygon for the selected ring/boundary."""
+        # Snapshot BEFORE clearing the in-progress clicks so undo
+        # restores the pre-finish trace state.
+        snap = self._snapshot_state()
         clicks = self._poly_clicks
         self._poly_clicks = []
         if len(clicks) < 3:
@@ -980,6 +1077,7 @@ class SemInspectorDialog(QDialog):
         index = sum(
             1 for p in self._polygons if p.ring == ring and p.kind == kind
         )
+        self._push_undo(snap)
         self._polygons.append(
             MeasuredPolygon(kind, ring, index, np.asarray(clicks, float))
         )
@@ -1040,6 +1138,7 @@ class SemInspectorDialog(QDialog):
             return
         removed = self._polygons[idx]
         partner = self._pair_partner(removed, exclude=idx)
+        self._push_undo()
         if partner is not None:
             self._polygons.pop(partner)
             if partner < idx:
@@ -1066,6 +1165,7 @@ class SemInspectorDialog(QDialog):
         """Remove every polygon of the active ring."""
         ring = self.polyRingCombo.currentIndex() + 1
         before = len(self._polygons)
+        self._push_undo()
         self._polygons = [p for p in self._polygons if p.ring != ring]
         self._selected_poly = None
         self._selected_vertex = None
@@ -1089,27 +1189,6 @@ class SemInspectorDialog(QDialog):
             else:
                 out.append(MeasuredCircle(c.kind, c.ring, c.azimuth, *ov))
         return out
-
-    def _circle_grab(self, x: float, y: float) -> MeasuredCircle | None:
-        """Circle to drag: near-rim (<=12 screen px) or contained."""
-        circles = self._effective_circles()
-        best = None
-        best_gap = self._grab_data(_RIM_GRAB_PX)
-        for c in circles:
-            gap = abs(math.hypot(c.xc - x, c.yc - y) - c.r)
-            if gap < best_gap:
-                best_gap = gap
-                best = c
-        if best is not None:
-            return best
-        inside = [
-            c
-            for c in circles
-            if math.hypot(c.xc - x, c.yc - y) <= c.r
-        ]
-        if inside:
-            return min(inside, key=lambda c: c.r)
-        return None
 
     def _reset_limits(self) -> None:
         """Frame the image (or, without one, every circle / polygon)."""
@@ -1222,6 +1301,21 @@ class SemInspectorDialog(QDialog):
             return f"{px * pxm * 1e6:.2f} µm" if pxm else f"{px:.1f} px"
 
         lines: list[str] = []
+        if (
+            est is None
+            and not self._polygons
+            and not self._added_circles
+            and pxm is None
+        ):
+            # Completely blank (e.g. after undoing Auto Select on a
+            # dialog without image/calibration): match the initial
+            # placeholder exactly.
+            self.infoLabel.setText("No analysis yet.")
+            self.exportSummaryLabel.setText(
+                "\n".join(self._export_lines())
+            )
+            self.pixelSizeLabel.setText("not calibrated")
+            return
         if pxm:
             lines.append(
                 f"pixel size: {pxm * 1e6:.4f} µm/px "

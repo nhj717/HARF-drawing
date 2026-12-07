@@ -871,6 +871,28 @@ def test_scaling_backcalc_hides_submode_and_reorders(
     assert fwd == sorted(fwd)
 
 
+def test_scaling_backcalc_hides_import_cane_image_button(
+    qapp, make_window
+) -> None:
+    """The cane SEM import row is Forward-only: Back-calc hides the
+    button and its row label; returning to Forward shows them again."""
+    win = make_window()
+    s = win.scaling_tab
+    assert s.modeCombo.currentText() == MODE_FORWARD
+    assert s.importCaneSemButton.isVisibleTo(s)
+    assert s.importCaneSemLabel.isVisibleTo(s)
+
+    s.modeCombo.setCurrentText(MODE_BACKCALC)
+    qapp.processEvents()
+    assert not s.importCaneSemButton.isVisibleTo(s)
+    assert not s.importCaneSemLabel.isVisibleTo(s)
+
+    s.modeCombo.setCurrentText(MODE_FORWARD)
+    qapp.processEvents()
+    assert s.importCaneSemButton.isVisibleTo(s)
+    assert s.importCaneSemLabel.isVisibleTo(s)
+
+
 def test_scaling_tab_has_no_backcalc_button(qapp, make_window) -> None:
     """The redundant 'Solve Back-Calc' button is gone (live recompute)."""
     win = make_window()
