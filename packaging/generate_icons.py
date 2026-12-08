@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate multi-resolution app icons for HARF-Drawing packaging.
 
-Converts ``reference/logo.jpg`` into a square-padded RGBA source and
+Converts ``reference/logo.png`` into a square-padded RGBA source and
 writes, into ``--out-dir`` (default ``packaging/build``):
 
 - ``harf_drawing.ico`` — Windows executable + Inno Setup installer icon
@@ -23,7 +23,7 @@ from pathlib import Path
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SOURCE_IMAGE = REPO_ROOT / "reference" / "logo.jpg"
+SOURCE_IMAGE = REPO_ROOT / "reference" / "logo.png"
 SOURCE_PNG = SOURCE_IMAGE
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "build"
 
@@ -52,7 +52,14 @@ def generate_icons(
     base = load_square_source(source)
 
     ico_path = out_dir / "harf_drawing.ico"
-    base.save(ico_path, format="ICO", sizes=[(s, s) for s in ICO_SIZES])
+    # ``bitmap_format="bmp"`` embeds classic BMP frames (not PNG frames)
+    # so legacy Windows shell / Explorer icon caches render every size.
+    base.save(
+        ico_path,
+        format="ICO",
+        sizes=[(s, s) for s in ICO_SIZES],
+        bitmap_format="bmp",
+    )
 
     icns_path = out_dir / "harf_drawing.icns"
     variants = [base.resize((s, s), Image.Resampling.LANCZOS) for s in ICNS_SIZES]
@@ -65,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="generate_icons",
         description=(
             "Generate the multi-size .ico (Windows) and .icns (macOS) "
-            "application icons from reference/logo.jpg."
+            "application icons from reference/logo.png."
         ),
     )
     parser.add_argument(

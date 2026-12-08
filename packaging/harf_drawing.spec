@@ -36,7 +36,7 @@ def _app_version() -> str:
         )
         if match:
             return match.group(1)
-    return "0.2.0"
+    return "0.2.1"
 
 
 VERSION = _app_version()
@@ -56,7 +56,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
-        (str(ROOT / "reference" / "logo.jpg"), "reference"),
+        (str(ROOT / "reference" / "logo.png"), "reference"),
         (str(ROOT / "reference" / "github-mark.png"), "reference"),
         (str(ROOT / "pyproject.toml"), "."),
         (str(VERSION_FILE), "."),
@@ -86,7 +86,14 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 exe_icon = None
-if sys.platform == "win32" and ICON_WIN.is_file():
+if sys.platform == "win32":
+    # Fail fast: never silently build a Windows executable with the
+    # default PyInstaller icon because the generated .ico is missing.
+    if not ICON_WIN.is_file():
+        raise FileNotFoundError(
+            f"missing {ICON_WIN}; run "
+            "'uv run python packaging/generate_icons.py' before building"
+        )
     exe_icon = str(ICON_WIN)
 
 exe = EXE(

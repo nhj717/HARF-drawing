@@ -16,9 +16,10 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QLocale
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
-from app.main_window import MainWindow
+from app.main_window import _LOGO_PATH, MainWindow
 from app.widgets.no_wheel import install_no_wheel_filter
 from src.io_utils import default_user_config_path
 
@@ -79,7 +80,7 @@ def _self_check() -> int:
     """Smoke-check a (possibly frozen) build without the Qt event loop.
 
     Verifies that the ``src`` and ``app`` packages import cleanly and that
-    the bundled icon assets (``reference/logo.jpg``,
+    the bundled icon assets (``reference/logo.png``,
     ``reference/github-mark.png``) resolve to existing files.  Returns 0 on
     success, 1 on any failure; never instantiates ``QApplication``.
     """
@@ -101,7 +102,7 @@ def _self_check() -> int:
     from app.main_window import _GITHUB_ICON_PATH, _LOGO_PATH
 
     for label, path in (
-        ("reference/logo.jpg", _LOGO_PATH),
+        ("reference/logo.png", _LOGO_PATH),
         ("reference/github-mark.png", _GITHUB_ICON_PATH),
     ):
         if not path.is_file():
@@ -128,6 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication.instance() or QApplication(
         ["harf-drawing"] if argv is not None else sys.argv
     )
+    # Give every top-level window (and the Windows taskbar) the bundled
+    # logo before the first window is created.
+    if _LOGO_PATH.exists():
+        app.setWindowIcon(QIcon(str(_LOGO_PATH)))
     app.setApplicationName(_APP_NAME)
     app.setApplicationDisplayName(_APP_DISPLAY_NAME)
     # Accidental wheel scrolling must never change an input value.
