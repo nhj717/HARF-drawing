@@ -79,7 +79,7 @@ def _self_check() -> int:
     """Smoke-check a (possibly frozen) build without the Qt event loop.
 
     Verifies that the ``src`` and ``app`` packages import cleanly and that
-    the bundled icon assets (``reference/Logo.png``,
+    the bundled icon assets (``reference/logo.jpg``,
     ``reference/github-mark.png``) resolve to existing files.  Returns 0 on
     success, 1 on any failure; never instantiates ``QApplication``.
     """
@@ -101,7 +101,7 @@ def _self_check() -> int:
     from app.main_window import _GITHUB_ICON_PATH, _LOGO_PATH
 
     for label, path in (
-        ("reference/Logo.png", _LOGO_PATH),
+        ("reference/logo.jpg", _LOGO_PATH),
         ("reference/github-mark.png", _GITHUB_ICON_PATH),
     ):
         if not path.is_file():

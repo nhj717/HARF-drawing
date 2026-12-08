@@ -6,7 +6,7 @@ Covers the PyInstaller packaging contracts:
   ``sys.frozen`` is set and from the repo root when unfrozen.
 - ``app.main --self-check`` returns ``0`` cleanly (no Qt event loop).
 - ``packaging/generate_icons.py`` produces valid non-empty ``.ico`` and
-  ``.icns`` files from ``reference/Logo.png``.
+  ``.icns`` files from ``reference/logo.jpg``.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def test_resource_root_unfrozen_anchors_to_repo_root() -> None:
     # Zero duplication: MainWindow delegates to the canonical updater
     # implementation (same function object).
     assert mw._resource_root is updater.resource_root
-    assert mw._LOGO_PATH == REPO_ROOT / "reference" / "Logo.png"
+    assert mw._LOGO_PATH == REPO_ROOT / "reference" / "logo.jpg"
     assert mw._GITHUB_ICON_PATH == REPO_ROOT / "reference" / "github-mark.png"
     assert mw._LOGO_PATH.is_file()
     assert mw._GITHUB_ICON_PATH.is_file()
@@ -38,20 +38,20 @@ def test_get_resource_path_frozen_uses_meipass(tmp_path: Path) -> None:
 
     fake_meipass = tmp_path / "_MEIPASS"
     (fake_meipass / "reference").mkdir(parents=True)
-    (fake_meipass / "reference" / "Logo.png").write_bytes(b"logo")
+    (fake_meipass / "reference" / "logo.jpg").write_bytes(b"logo")
     (fake_meipass / "reference" / "github-mark.png").write_bytes(b"mark")
     sys.frozen = True
     sys._MEIPASS = str(fake_meipass)
     try:
         assert mw._resource_root() == fake_meipass
         assert (
-            mw.get_resource_path("reference/Logo.png")
-            == fake_meipass / "reference" / "Logo.png"
+            mw.get_resource_path("reference/logo.jpg")
+            == fake_meipass / "reference" / "logo.jpg"
         )
         # Module-level constants follow the *current* environment.
         reloaded = importlib.reload(mw)
         assert reloaded._REPO_ROOT == fake_meipass
-        assert reloaded._LOGO_PATH == fake_meipass / "reference" / "Logo.png"
+        assert reloaded._LOGO_PATH == fake_meipass / "reference" / "logo.jpg"
         assert (
             reloaded._GITHUB_ICON_PATH
             == fake_meipass / "reference" / "github-mark.png"

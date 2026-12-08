@@ -65,14 +65,14 @@ _resource_root = resource_root
 
 
 def get_resource_path(rel: str | Path) -> Path:
-    """Resolve a bundled asset (e.g. ``"reference/Logo.png"``)."""
+    """Resolve a bundled asset (e.g. ``"reference/logo.jpg"``)."""
     return _resource_root() / rel
 
 
 # Bundled assets: resolved from ``sys._MEIPASS`` in frozen builds and from
 # the repo root otherwise, so the app runs from any cwd either way.
 _REPO_ROOT = _resource_root()
-_LOGO_PATH = get_resource_path("reference/Logo.png")
+_LOGO_PATH = get_resource_path("reference/logo.jpg")
 _GITHUB_ICON_PATH = get_resource_path("reference/github-mark.png")
 
 

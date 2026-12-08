@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate multi-resolution app icons for HARF-Drawing packaging.
 
-Converts ``reference/Logo.png`` into a square-padded RGBA source and
+Converts ``reference/logo.jpg`` into a square-padded RGBA source and
 writes, into ``--out-dir`` (default ``packaging/build``):
 
 - ``harf_drawing.ico`` — Windows executable + Inno Setup installer icon
@@ -23,14 +23,15 @@ from pathlib import Path
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SOURCE_PNG = REPO_ROOT / "reference" / "Logo.png"
+SOURCE_IMAGE = REPO_ROOT / "reference" / "logo.jpg"
+SOURCE_PNG = SOURCE_IMAGE
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "build"
 
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 ICNS_SIZES = (16, 32, 128, 256, 512, 1024)
 
 
-def load_square_source(source: Path = SOURCE_PNG) -> Image.Image:
+def load_square_source(source: Path = SOURCE_IMAGE) -> Image.Image:
     """Load the logo, converted to RGBA and centered on a square canvas."""
     logo = Image.open(source).convert("RGBA")
     side = max(logo.size)
@@ -42,7 +43,7 @@ def load_square_source(source: Path = SOURCE_PNG) -> Image.Image:
 
 
 def generate_icons(
-    out_dir: Path, source: Path = SOURCE_PNG
+    out_dir: Path, source: Path = SOURCE_IMAGE
 ) -> tuple[Path, Path]:
     """Write ``harf_drawing.ico`` and ``harf_drawing.icns`` to ``out_dir``."""
     if not source.is_file():
@@ -64,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="generate_icons",
         description=(
             "Generate the multi-size .ico (Windows) and .icns (macOS) "
-            "application icons from reference/Logo.png."
+            "application icons from reference/logo.jpg."
         ),
     )
     parser.add_argument(
@@ -76,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--source",
         type=Path,
-        default=SOURCE_PNG,
-        help=f"source logo PNG (default: {SOURCE_PNG})",
+        default=SOURCE_IMAGE,
+        help=f"source logo image (default: {SOURCE_IMAGE})",
     )
     args = parser.parse_args(argv)
     ico_path, icns_path = generate_icons(args.out_dir, args.source)

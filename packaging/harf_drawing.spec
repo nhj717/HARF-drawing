@@ -56,7 +56,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
-        (str(ROOT / "reference" / "Logo.png"), "reference"),
+        (str(ROOT / "reference" / "logo.jpg"), "reference"),
         (str(ROOT / "reference" / "github-mark.png"), "reference"),
         (str(ROOT / "pyproject.toml"), "."),
         (str(VERSION_FILE), "."),
