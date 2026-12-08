@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -75,8 +76,18 @@ class _FakeResponse:
 # ---------------------------------------------------------------------------
 
 
+def _pyproject_version() -> str:
+    """Return the version declared in the repo's ``pyproject.toml``."""
+    with (REPO_ROOT / "pyproject.toml").open("rb") as fh:
+        data = tomllib.load(fh)
+    return data["project"]["version"]
+
+
 def test_get_app_version_unfrozen_reads_pyproject() -> None:
-    assert get_app_version() == "0.1.0"
+    expected = _pyproject_version()
+    assert get_app_version() == expected
+    # The shipped version must be valid SemVer and at least 0.2.0.
+    assert parse_version(expected) >= parse_version("0.2.0")
 
 
 def test_get_app_version_frozen_prefers_bundled_version_file(
@@ -98,7 +109,7 @@ def test_get_app_version_frozen_falls_back_to_pyproject(
     shutil.copy(REPO_ROOT / "pyproject.toml", meipass / "pyproject.toml")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
-    assert get_app_version() == "0.1.0"
+    assert get_app_version() == _pyproject_version()
 
 
 def test_parse_version_semver_ordering() -> None:

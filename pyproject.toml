@@ -1,6 +1,6 @@
 [project]
 name = "harf-drawing"
-version = "0.1.0"
+version = "0.2.0"
 description = "Heat-Assisted Robust Fiber (HARF) drawing simulator (MATLAB v1.5 port)"
 requires-python = ">=3.12"
 dependencies = [

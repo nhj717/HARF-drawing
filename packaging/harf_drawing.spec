@@ -36,7 +36,7 @@ def _app_version() -> str:
         )
         if match:
             return match.group(1)
-    return "0.1.0"
+    return "0.2.0"
 
 
 VERSION = _app_version()
