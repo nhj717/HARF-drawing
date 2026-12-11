@@ -769,3 +769,56 @@ def test_sem_inspector_auto_select_reference(qapp) -> None:
         assert poly.vertices[0][1] != v0[1]
     finally:
         cleanup_widget(qapp, dlg)
+
+
+def test_sem_inspector_outer_polygon_and_od_recalibration_undo(qapp) -> None:
+    """Undo restores traceOuterButton state and rolls back OD recalibration."""
+    img = _sem_two_ring_image()
+    dlg = SemInspectorDialog(
+        image=img,
+        calibration=ScaleCalibration(2e-6),
+        stage="cane",
+        nested=1,
+    )
+    try:
+        dlg.knownOdEdit.setText("3.8")
+        cx, cy = 512.0 + 215.0, 512.0
+        dlg.polyRingCombo.setCurrentText("cap1")
+        dlg.traceOuterButton.click()
+        dlg._on_press(_mpl_event(cx + 105.0, cy))
+        assert dlg.traceOuterButton.isChecked()
+        dlg.traceInnerButton.click()
+        assert dlg.traceInnerButton.isChecked()
+        dlg.undo()
+        assert dlg.traceOuterButton.isChecked()
+        assert not dlg.traceInnerButton.isChecked()
+        assert dlg._draw_boundary == "cap_outer"
+
+        px_before = dlg._pixel_size_m
+        od_before = dlg._effective_diameter_px("od")
+        # Clear stack before clicking 3 points so we verify 3 click pushes
+        # + 1 _finish_circle push (auto-recalibration adds no 5th step).
+        dlg._undo_stack.clear()
+        dlg.circleTargetCombo.setCurrentText("OD_c")
+        dlg.toolCircle.click()
+        for th in (0.0, 2.1, 4.2):
+            dlg._on_press(
+                _mpl_event(
+                    512.0 + 300.0 * math.cos(th),
+                    512.0 + 300.0 * math.sin(th),
+                )
+            )
+        assert len(dlg._undo_stack) == 4
+        assert dlg._effective_diameter_px("od") == pytest.approx(
+            600.0, rel=1e-3
+        )
+        assert dlg._pixel_size_m != pytest.approx(px_before, rel=1e-3)
+        # Single undo rolls back BOTH the installed OD_c circle and pixel size.
+        dlg.undo()
+        assert len(dlg._undo_stack) == 3
+        assert dlg._pixel_size_m == pytest.approx(px_before, rel=1e-9)
+        assert dlg._effective_diameter_px("od") == pytest.approx(
+            od_before, rel=1e-9
+        )
+    finally:
+        cleanup_widget(qapp, dlg)

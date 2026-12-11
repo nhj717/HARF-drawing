@@ -236,7 +236,6 @@ def build_cyberpunk_qss(colors: dict | None = None) -> str:
     text_muted = c.get("text_muted", TEXT_MUTED)
     border_color = c.get("border", BORDER)
     border_subtle = c.get("border_subtle", BORDER_SUBTLE)
-    green_success = c.get("green", GREEN)
 
     return f"""
 /* Global reset & typography */
@@ -412,6 +411,11 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
     background-color: {surface_lowest};
     color: {text_muted};
     border: 1px solid {border_subtle};
+}}
+QLineEdit[readOnly="true"] {{
+    background-color: {surface_low};
+    color: {text_muted};
+    border: 1px dashed {border_color};
 }}
 QLabel:disabled {{
     color: {text_muted};
@@ -626,29 +630,6 @@ KpiCard:disabled {{
 KpiCard:hover {{
     border-color: {cyan_accent};
     background-color: {surface};
-}}
-QFrame#kpi_frame {{
-    background-color: {surface_low};
-    border: 1px solid {border_subtle};
-    border-radius: 6px;
-}}
-
-/* Ratio badges: neon green (ok) / neon red (alert) on dark chips. */
-QLabel#ratio_badge_ok {{
-    color: {green_success};
-    background-color: rgba(0, 230, 118, 0.10);
-    border: 1px solid {green_success};
-    border-radius: 3px;
-    padding: 1px 8px;
-    font-weight: bold;
-}}
-QLabel#ratio_badge_bad {{
-    color: #ff5252;
-    background-color: rgba(255, 82, 82, 0.10);
-    border: 1px solid #ff5252;
-    border-radius: 3px;
-    padding: 1px 8px;
-    font-weight: bold;
 }}
 
 /* Stage tables (Cane & Stack tab) */

@@ -92,8 +92,7 @@ class MaterialProperty:
         self.name = name
         self.kind = kind
         self._expr = CompiledExpression(source, ("T",))
-        bounds = _PROPERTY_BOUNDS.get(kind)
-        self._bounds = bounds if bounds is not None else None
+        self._bounds = _PROPERTY_BOUNDS.get(kind)
 
     @property
     def source(self) -> str:
@@ -187,28 +186,25 @@ class MaterialSet:
         )
 
 
+    def validate(self, inputs: SimulationInputs) -> None:
+        """Validate every compiled expression on representative grids."""
+        z_grid = np.linspace(0.0, max(inputs.L, inputs.Lfour), 200)
+        self.profil.validate(
+            z_grid, positive=False, name="furnace profile"
+        )
+        for prop in (
+            self.rho, self.gamma, self.cp, self.viscosity, self.alpha
+        ):
+            prop.validate()
+        for ring in self.rings:
+            ring.gamma.validate()
+            ring.viscosity.validate()
+
+
 def validate_materials(inputs: SimulationInputs) -> None:
     """Validate every user expression; raises ``ExpressionError``.
 
     Rejects syntax errors, unsafe AST nodes and non-positive / NaN
     evaluations over a representative temperature grid.
     """
-    profil = CompiledExpression(inputs.furnace_profile_expr, ("z",))
-    z_grid = np.linspace(0.0, max(inputs.L, inputs.Lfour), 200)
-    profil.validate(z_grid, positive=False, name="furnace profile")
-    for prop in (
-        MaterialProperty("rho", inputs.rho_expr, kind="rho"),
-        MaterialProperty("gamma", inputs.gamma_expr, kind="gamma"),
-        MaterialProperty("cp", inputs.cp_expr, kind="cp"),
-        MaterialProperty("viscosity", inputs.viscosity_expr,
-                         kind="viscosity"),
-        MaterialProperty("alpha", inputs.alpha_expr, kind="alpha"),
-    ):
-        prop.validate()
-    for i, ring in enumerate(inputs.rings):
-        MaterialProperty(
-            f"gamma_{i + 1}", ring.gamma_expr, kind="gamma"
-        ).validate()
-        MaterialProperty(
-            f"viscosity_{i + 1}", ring.viscosity_expr, kind="viscosity"
-        ).validate()
+    MaterialSet.build(inputs).validate(inputs)

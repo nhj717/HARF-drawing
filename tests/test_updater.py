@@ -18,6 +18,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -64,7 +65,7 @@ class _FakeResponse:
             self._payload = self._payload[size:]
         return data
 
-    def __enter__(self) -> "_FakeResponse":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> bool:

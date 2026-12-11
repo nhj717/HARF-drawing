@@ -20,6 +20,7 @@ import urllib.request
 from PySide6.QtCore import QThread, Signal
 
 from app.updater import (
+    GITHUB_REPO,
     ChecksumMismatchError,
     DownloadCancelled,
     ReleaseAsset,
@@ -46,13 +47,54 @@ __all__ = [
 ]
 
 
-class SimulationWorker(QThread):
-    """Runs one direct simulation off the GUI thread."""
+class _CancellableWorker(QThread):
+    """Base worker with cooperative ``threading.Event`` cancellation."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation."""
+        self._cancel_event.set()
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        return self._cancel_event
+
+
+class _SolverWorker(_CancellableWorker):
+    """Shared QThread runner for direct simulation and optimization."""
 
     progress = Signal(str, float)
     status_changed = Signal(str)
-    result_ready = Signal(object)  # SimulationResult
+    result_ready = Signal(object)
     error_occurred = Signal(str)
+
+    _start_message = "Running computation..."
+    _error_prefix = "Unexpected solver error"
+
+    def _run_solver(self):  # pragma: no cover - overridden in subclasses
+        raise NotImplementedError
+
+    def run(self) -> None:  # (Qt override)
+        self.status_changed.emit(self._start_message)
+        try:
+            result = self._run_solver()
+        except Exception as exc:  # noqa: BLE001 - GUI must never crash
+            self.error_occurred.emit(
+                f"{self._error_prefix}: {type(exc).__name__}: {exc}"
+            )
+            return
+        self.status_changed.emit(_status_text(result.status.value))
+        self.result_ready.emit(result)
+
+
+class SimulationWorker(_SolverWorker):
+    """Runs one direct simulation off the GUI thread."""
+
+    _start_message = "Running direct computation..."
+    _error_prefix = "Unexpected simulation error"
 
     def __init__(
         self,
@@ -63,43 +105,21 @@ class SimulationWorker(QThread):
         super().__init__(parent)
         self._inputs = inputs
         self._dz = dz
-        self._cancel_event = threading.Event()
 
-    # -- control -----------------------------------------------------------
-    def cancel(self) -> None:
-        """Request cooperative cancellation (honored within one ODE eval)."""
-        self._cancel_event.set()
-
-    @property
-    def cancel_event(self) -> threading.Event:
-        return self._cancel_event
-
-    # -- thread body ---------------------------------------------------------
-    def run(self) -> None:  # noqa: N802 (Qt override)
-        self.status_changed.emit("Running direct computation...")
-        try:
-            result = run_direct_simulation(
-                self._inputs,
-                dz=self._dz,
-                cancel_event=self._cancel_event,
-                progress=lambda msg, frac: self.progress.emit(msg, frac),
-            )
-        except Exception as exc:  # noqa: BLE001 - GUI must never crash
-            self.error_occurred.emit(
-                f"Unexpected simulation error: {type(exc).__name__}: {exc}"
-            )
-            return
-        self.status_changed.emit(_status_text(result.status.value))
-        self.result_ready.emit(result)
+    def _run_solver(self):
+        return run_direct_simulation(
+            self._inputs,
+            dz=self._dz,
+            cancel_event=self._cancel_event,
+            progress=lambda msg, frac: self.progress.emit(msg, frac),
+        )
 
 
-class OptimizationWorker(QThread):
+class OptimizationWorker(_SolverWorker):
     """Runs the (Tmax, Pcore, DeltaP_i) optimization off the GUI thread."""
 
-    progress = Signal(str, float)
-    status_changed = Signal(str)
-    result_ready = Signal(object)  # OptimizationResult
-    error_occurred = Signal(str)
+    _start_message = "Running optimization..."
+    _error_prefix = "Unexpected optimization error"
 
     def __init__(
         self,
@@ -112,32 +132,15 @@ class OptimizationWorker(QThread):
         self._inputs = inputs
         self._opt = opt
         self._dz = dz
-        self._cancel_event = threading.Event()
 
-    def cancel(self) -> None:
-        self._cancel_event.set()
-
-    @property
-    def cancel_event(self) -> threading.Event:
-        return self._cancel_event
-
-    def run(self) -> None:  # noqa: N802 (Qt override)
-        self.status_changed.emit("Running optimization...")
-        try:
-            result = run_optimization(
-                self._inputs,
-                self._opt,
-                dz=self._dz,
-                cancel_event=self._cancel_event,
-                progress=lambda msg, frac: self.progress.emit(msg, frac),
-            )
-        except Exception as exc:  # noqa: BLE001 - GUI must never crash
-            self.error_occurred.emit(
-                f"Unexpected optimization error: {type(exc).__name__}: {exc}"
-            )
-            return
-        self.status_changed.emit(_status_text(result.status.value))
-        self.result_ready.emit(result)
+    def _run_solver(self):
+        return run_optimization(
+            self._inputs,
+            self._opt,
+            dz=self._dz,
+            cancel_event=self._cancel_event,
+            progress=lambda msg, frac: self.progress.emit(msg, frac),
+        )
 
 
 def _status_text(value: str) -> str:
@@ -152,7 +155,7 @@ class UpdateCheckWorker(QThread):
 
     def __init__(
         self,
-        repo: str = "nhj717/HARF-drawing",
+        repo: str = GITHUB_REPO,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -163,7 +166,7 @@ class UpdateCheckWorker(QThread):
         """No cooperative cancel point (one ``urlopen``); parity API."""
 
     # -- thread body ---------------------------------------------------------
-    def run(self) -> None:  # noqa: N802 (Qt override)
+    def run(self) -> None:  # (Qt override)
         try:
             result = fetch_latest_release(repo=self._repo)
         except Exception as exc:  # noqa: BLE001 - GUI must never crash
@@ -175,7 +178,7 @@ class UpdateCheckWorker(QThread):
         self.result_ready.emit(result)
 
 
-class UpdateInstallWorker(QThread):
+class UpdateInstallWorker(_CancellableWorker):
     """Downloads / installs one release update off the GUI thread.
 
     ``SOURCE_GIT`` runs the ``git pull --ff-only`` + ``uv sync``
@@ -204,17 +207,9 @@ class UpdateInstallWorker(QThread):
         self._release = release
         self._asset = asset
         self._checksum_asset = checksum_asset
-        self._cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancel_event.set()
-
-    @property
-    def cancel_event(self) -> threading.Event:
-        return self._cancel_event
 
     # -- thread body ---------------------------------------------------------
-    def run(self) -> None:  # noqa: N802 (Qt override)
+    def run(self) -> None:  # (Qt override)
         if self._mode is RuntimeEnv.SOURCE_GIT:
             self.status_message.emit(
                 "Updating the source checkout (git pull --ff-only)..."

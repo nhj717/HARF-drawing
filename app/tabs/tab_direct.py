@@ -12,7 +12,6 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QFileDialog,
     QFormLayout,
     QGridLayout,
@@ -22,18 +21,16 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from app.theme import RED, SURFACE_LOWEST, TEXT_MUTED, TEXT_PRIMARY, mono_font_family
-from app.widgets.cross_section_canvas import CrossSectionCanvas
-from app.widgets.plot_canvas import (
-    AXIAL_VIEWS,
-    SCHEMATIC_VIEW,
-    TEMPERATURE_VIEW,
-    PlotCanvas,
+from app.theme import TEXT_MUTED, TEXT_PRIMARY, mono_font_family
+from app.widgets.axial_view_panel import (
+    AxialViewPanel,
+    WorkerUiMixin,
+    export_results_dialog,
+    make_error_banner,
 )
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import (
@@ -42,7 +39,6 @@ from app.widgets.validators import (
     read_double,
 )
 from app.workers import SimulationWorker
-from src.io_utils import export_results_table
 from src.models import (
     DEFAULT_PCAP_MBAR,
     DEFAULT_PCORE_MBAR,
@@ -50,7 +46,10 @@ from src.models import (
     MAX_NESTED_RINGS,
     SimulationInputs,
     SimulationResult,
+    m_per_s_to_m_per_min,
+    m_to_um,
     mbar_to_pa,
+    pa_to_mbar,
 )
 
 __all__ = ["DirectTab"]
@@ -90,7 +89,7 @@ class _ValueReadout(QLabel):
         self.setText("\u2014")
 
 
-class DirectTab(QWidget):
+class DirectTab(WorkerUiMixin, QWidget):
     """Direct simulation tab: process inputs, run controls, plots, I/O."""
 
     run_requested = Signal()
@@ -139,13 +138,7 @@ class DirectTab(QWidget):
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.status_label = QLabel("Idle.")
-        self.diag_banner = QLabel("")
-        self.diag_banner.setWordWrap(True)
-        self.diag_banner.setStyleSheet(
-            f"background: {SURFACE_LOWEST}; border: 1px solid {RED}; "
-            f"padding: 6px; color: {RED};"
-        )
-        self.diag_banner.hide()
+        self.diag_banner = make_error_banner()
 
         run_row = QHBoxLayout()
         run_row.addWidget(self.runButton)
@@ -167,15 +160,12 @@ class DirectTab(QWidget):
         badge_row.addWidget(self.maxNest3Badge)
         badge_row.addStretch(1)
 
-        self.viewCombo = QComboBox()
-        self.viewCombo.addItems(AXIAL_VIEWS)
-        self.viewCombo.setCurrentText(TEMPERATURE_VIEW)
+        self.viewPanel = AxialViewPanel()
+        self.viewCombo = self.viewPanel.viewCombo
+        self.plotCanvas = self.viewPanel.plotCanvas
+        self.crossSection = self.viewPanel.crossSection
+        self.view_stack = self.viewPanel.view_stack
         self.viewCombo.currentTextChanged.connect(self._on_view_changed)
-        self.plotCanvas = PlotCanvas()
-        self.crossSection = CrossSectionCanvas()
-        self.view_stack = QStackedWidget()
-        self.view_stack.addWidget(self.plotCanvas)  # index 0
-        self.view_stack.addWidget(self.crossSection)  # index 1
 
         self.saveCsvButton = QPushButton("Save results (.csv)")
         self.saveCsvButton.setObjectName("btn_export")
@@ -183,6 +173,8 @@ class DirectTab(QWidget):
         self.saveTxtButton = QPushButton("Save results (.txt)")
         self.saveTxtButton.setObjectName("btn_export")
         self.saveTxtButton.clicked.connect(lambda: self._export("txt"))
+        self.viewPanel.header_layout.addWidget(self.saveCsvButton)
+        self.viewPanel.header_layout.addWidget(self.saveTxtButton)
 
         # Post-run final-fiber KPI readouts (MATLAB output panel).
         self.finalOutputBox = self._build_final_output_panel()
@@ -200,20 +192,9 @@ class DirectTab(QWidget):
         left_layout.addWidget(self.finalOutputBox)
         left_layout.addStretch(1)
 
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        plot_row = QHBoxLayout()
-        plot_row.addWidget(QLabel("View:"))
-        plot_row.addWidget(self.viewCombo)
-        plot_row.addStretch(1)
-        plot_row.addWidget(self.saveCsvButton)
-        plot_row.addWidget(self.saveTxtButton)
-        right_layout.addLayout(plot_row)
-        right_layout.addWidget(self.view_stack, stretch=1)
-
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(wrap_scroll(left))
-        self.splitter.addWidget(right)
+        self.splitter.addWidget(self.viewPanel)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([430, 830])
@@ -301,36 +282,14 @@ class DirectTab(QWidget):
 
     def attach_worker(self, worker: SimulationWorker) -> None:
         """Wire a freshly created worker and start it."""
-        self._worker = worker
-        worker.progress.connect(self._on_progress)
-        worker.status_changed.connect(self.status_label.setText)
-        worker.result_ready.connect(self._on_worker_result)
-        worker.error_occurred.connect(self._on_worker_error)
-        worker.finished.connect(self._on_worker_finished)
-        self.runButton.setEnabled(False)
-        self.cancelButton.setEnabled(True)
-        self.progress_bar.setValue(0)
-        worker.start()
-
-    def _on_cancel(self) -> None:
-        if self._worker is not None:
-            self.status_label.setText("Cancelling...")
-            self._worker.cancel()
-
-    def _on_progress(self, message: str, frac: float) -> None:
-        self.status_label.setText(message)
-        self.progress_bar.setValue(int(max(0.0, min(1.0, frac)) * 100))
+        self._attach_worker_common(
+            worker, self._on_worker_result, self._on_worker_error
+        )
 
     def _on_worker_error(self, message: str) -> None:
         self.status_label.setText("Error.")
         self.diag_banner.setText(message)
         self.diag_banner.show()
-
-    def _on_worker_finished(self) -> None:
-        self.runButton.setEnabled(True)
-        self.cancelButton.setEnabled(False)
-        self.progress_bar.setValue(100)
-        self._worker = None
 
     def _on_worker_result(self, result: SimulationResult) -> None:
         self.set_result(result)
@@ -366,30 +325,26 @@ class DirectTab(QWidget):
             for badge in (
                 self.maxContactBadge, self.maxNest2Badge, self.maxNest3Badge,
             ):
-                badge.set_ratio(float("nan"), 1.0)
+                badge.reset()
             return
-        rc1 = np.asarray(result.Rc[0])
-        contact = np.asarray(result.R_contact)
-        good = (rc1 > 0.0) & (contact > 0.0)
-        if good.any():
-            # Point-wise axial max at matching z (MATLAB max(Rc./rcontact)).
-            self.maxContactBadge.set_ratio(
-                float(np.max(rc1[good] / contact[good])), 1.0
-            )
+        max_ratio = result.max_rc1_over_rcontact
+        if max_ratio is not None:
+            self.maxContactBadge.set_ratio(max_ratio, 1.0)
         else:
             self.maxContactBadge.set_ratio(float("nan"), 1.0)
         for badge, index in (
             (self.maxNest2Badge, 1), (self.maxNest3Badge, 2),
         ):
-            if index < len(result.Rc) and index < len(result.rc):
-                dc = 2.0 * np.asarray(result.Rc[index])
-                dch = 2.0 * np.asarray(result.rc[index - 1])
-                good = (dc > 0.0) & (dch > 0.0)
-                if good.any():
-                    ratio = float(np.max(dc[good] / dch[good]))
-                    badge.set_ratio(ratio, 1.0)
-                    continue
-            badge.set_ratio(float("nan"), 1.0)
+            if index >= len(result.Rc) or index >= len(result.rc):
+                badge.reset()
+                continue
+            dc = 2.0 * np.asarray(result.Rc[index])
+            dch = 2.0 * np.asarray(result.rc[index - 1])
+            good = (dc > 0.0) & (dch > 0.0)
+            if good.any():
+                badge.set_ratio(float(np.max(dc[good] / dch[good])), 1.0)
+            else:
+                badge.set_ratio(float("nan"), 1.0)
 
     # -- final-fiber readouts --------------------------------------------
     def _render_final_outputs(self, result: SimulationResult | None) -> None:
@@ -408,24 +363,24 @@ class DirectTab(QWidget):
             for badge in self.ringRatioBadges:
                 badge.reset()
             return
-        self.kpiVf.set_data(f"{result.w[-1] * 60.0:.4g}")
-        self.kpiDf.set_data(f"{2.0 * result.R[-1] * 1e6:.4g}")
-        self.kpiDfBore.set_data(f"{2.0 * result.r[-1] * 1e6:.4g}")
-        self.kpiDcore.set_data(f"{result.D_core[-1] * 1e6:.4g}")
+        self.kpiVf.set_data(f"{m_per_s_to_m_per_min(result.w[-1]):.4g}")
+        self.kpiDf.set_data(f"{m_to_um(2.0 * result.R[-1]):.4g}")
+        self.kpiDfBore.set_data(f"{m_to_um(2.0 * result.r[-1]):.4g}")
+        self.kpiDcore.set_data(f"{m_to_um(result.D_core[-1]):.4g}")
         if result.Rc and len(result.Rc[0]):
             self.kpiDcf.set_data(
-                f"{2.0 * result.Rc[0][-1] * 1e6:.4g}"
+                f"{m_to_um(2.0 * result.Rc[0][-1]):.4g}"
             )
         if result.rc and len(result.rc[0]):
             self.kpiDcfBore.set_data(
-                f"{2.0 * result.rc[0][-1] * 1e6:.4g}"
+                f"{m_to_um(2.0 * result.rc[0][-1]):.4g}"
             )
         if (
             result.Rc and result.rc
             and len(result.Rc[0]) and len(result.rc[0])
         ):
             self.kpiTf.set_data(
-                f"{(result.Rc[0][-1] - result.rc[0][-1]) * 1e6:.4g}"
+                f"{m_to_um(result.Rc[0][-1] - result.rc[0][-1]):.4g}"
             )
         if result.Rc and len(result.Rc[0]) and len(result.R_contact):
             self.finalContactBadge.set_ratio(
@@ -447,52 +402,31 @@ class DirectTab(QWidget):
 
     # -- views -------------------------------------------------------------------
     def _on_view_changed(self, view: str) -> None:
-        if view == SCHEMATIC_VIEW:
-            self.view_stack.setCurrentIndex(1)
-            self.crossSection.set_result(self._result)
-        elif self._result is not None:
-            self.view_stack.setCurrentIndex(0)
-            self.plotCanvas.draw_axial_view(self._result, view)
-        elif self._last_inputs is not None and view.startswith("Temperature"):
-            self.view_stack.setCurrentIndex(0)
-            self.refresh_pre_run_profile(self._last_inputs)
-        else:
-            self.view_stack.setCurrentIndex(0)
-            self.plotCanvas.clear("No data yet — run a computation.")
+        self.viewPanel.show_view(
+            view,
+            self._result,
+            self._last_inputs,
+            "No data yet — run a computation.",
+        )
 
     def refresh_pre_run_profile(self, inputs: SimulationInputs) -> None:
         """Live pre-run axial furnace profile (no result installed)."""
-        if self._result is not None or self.view_stack.currentIndex() == 1:
-            return
-        self._last_inputs = inputs
-        if self.viewCombo.currentText() != TEMPERATURE_VIEW:
-            # Un-run views keep their empty-state prompt.
-            return
-        self.plotCanvas.plot_initial_furnace_temperature(
-            inputs.L,
-            inputs.Lfour,
-            inputs.Tmax_C,
-            inputs.Text_C,
-            inputs.furnace_profile_expr,
-        )
+        if self.viewPanel.refresh_pre_run_profile(
+            inputs, has_result=self._result is not None
+        ):
+            self._last_inputs = inputs
 
     # -- export --------------------------------------------------------------------
     def _export(self, fmt: str) -> None:
-        if self._result is None:
-            self.status_label.setText("Nothing to export yet.")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save results", f"harf_results.{fmt}",
-            f"Results (*.{fmt})",
+        export_results_dialog(
+            self,
+            self._result,
+            f"harf_results.{fmt}",
+            "Save results",
+            self.status_label,
+            fmt,
+            get_save_file_name=QFileDialog.getSaveFileName,
         )
-        if not path:
-            return
-        try:
-            export_results_table(self._result, path, fmt=fmt)
-        except (OSError, ValueError) as exc:
-            self.status_label.setText(f"Export failed: {exc}")
-            return
-        self.status_label.setText(f"Results saved to {path}")
 
     # -- data exchange -----------------------------------------------------------------
     def to_fields(self, nb_nested: int) -> dict:
@@ -508,10 +442,10 @@ class DirectTab(QWidget):
 
     def apply_inputs(self, inputs: SimulationInputs) -> None:
         self.TmaxEdit.setText(f"{inputs.Tmax_C:.10g}")
-        self.PcoreEdit.setText(f"{inputs.Pcore / 100.0:.10g}")
+        self.PcoreEdit.setText(f"{pa_to_mbar(inputs.Pcore):.10g}")
         for i, edit in enumerate(self.pcapEdits):
             value = (
-                inputs.Pcap[i] / 100.0 if i < len(inputs.Pcap)
+                pa_to_mbar(inputs.Pcap[i]) if i < len(inputs.Pcap)
                 else DEFAULT_PCAP_MBAR
             )
             edit.setText(f"{value:.10g}")
@@ -521,10 +455,10 @@ class DirectTab(QWidget):
     ) -> None:
         """Programmatic transfer used by "Apply to Direct Computation"."""
         self.TmaxEdit.setText(f"{float(t_max_c):.10g}")
-        self.PcoreEdit.setText(f"{float(p_core_pa) / 100.0:.10g}")
+        self.PcoreEdit.setText(f"{pa_to_mbar(float(p_core_pa)):.10g}")
         for i, edit in enumerate(self.pcapEdits):
             if i < len(pcap_pa):
-                edit.setText(f"{float(pcap_pa[i]) / 100.0:.10g}")
+                edit.setText(f"{pa_to_mbar(float(pcap_pa[i])):.10g}")
 
     # -- helpers for tests ------------------------------------------------------------
     def status_text(self) -> str:

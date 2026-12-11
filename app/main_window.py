@@ -33,7 +33,7 @@ from app.tabs.tab_optimization import OptimizationTab
 from app.tabs.tab_parameters import ParameterTab
 from app.tabs.tab_scaling import ScalingTab
 from app.theme import build_cyberpunk_qss, set_application_font
-from app.updater import get_app_version, resource_root
+from app.updater import GITHUB_URL, get_app_version, resource_root
 from app.widgets.cross_section_canvas import CrossSectionCanvas
 from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.plot_canvas import PlotCanvas
@@ -53,8 +53,6 @@ from src.models import (
 from src.scaling import solver_inputs_to_scaling
 
 __all__ = ["MainWindow"]
-
-_GITHUB_URL = "https://github.com/nhj717/HARF-drawing"
 
 
 # Zero-duplication asset resolution: the single canonical (frozen
@@ -130,6 +128,7 @@ class MainWindow(QMainWindow):
 
         # -- live-edit autosave & exit persistence ------------------------
         self._loading_config = False
+        self._suppress_refresh = False
         # Guards closeEvent- and aboutToQuit-driven saves from running
         # twice for the same window.
         self._closed = False
@@ -204,7 +203,7 @@ class MainWindow(QMainWindow):
                 QIcon(str(_GITHUB_ICON_PATH)), "Open GitHub page", self
             )
             self.github_action.triggered.connect(
-                lambda: QDesktopServices.openUrl(QUrl(_GITHUB_URL))
+                lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL))
             )
             toolbar.addAction(self.github_action)
 
@@ -267,9 +266,23 @@ class MainWindow(QMainWindow):
         self.scaling_tab.push_requested.connect(self._on_scaling_push)
         self._refresh_cross_tab_state()
 
+    @contextlib.contextmanager
+    def _batch_update(self):
+        """Coalesce multi-tab programmatic edits into a single refresh."""
+        prev = self._suppress_refresh
+        self._suppress_refresh = True
+        try:
+            yield
+        finally:
+            self._suppress_refresh = prev
+        if not self._suppress_refresh:
+            self._refresh_cross_tab_state()
+
     # -- cross-tab state --------------------------------------------------------
     def _refresh_cross_tab_state(self) -> None:
         """Propagate every tab edit into all live plots and badges."""
+        if self._suppress_refresh:
+            return
         r0, _ = self.jacket_tab.geometry()
         self.capillaries_tab.update_contact_badge(
             r0, int(self.capillaries_tab.ncapSpinBox.value())
@@ -373,6 +386,38 @@ class MainWindow(QMainWindow):
         self.scaling_tab.apply_pulled(state)
         self.statusBar().showMessage("Solver state pulled into Cane & Stack.")
 
+    def _snapshot_solver_tabs(self) -> tuple:
+        j = self.jacket_tab
+        c = self.capillaries_tab
+        o = self.optimization_tab
+        return (
+            j.D0Edit.text(),
+            j.d0Edit.text(),
+            c.ncapSpinBox.value(),
+            c.nestedSpinBox.value(),
+            tuple(e.text() for e in c.dcEdits),
+            tuple(e.text() for e in c.dccEdits),
+            o.tfEdit.text(),
+            o.Dcf1Edit.text(),
+            o.DcoreEdit.text(),
+        )
+
+    def _restore_solver_tabs(self, snapshot: tuple) -> None:
+        j = self.jacket_tab
+        c = self.capillaries_tab
+        o = self.optimization_tab
+        j.D0Edit.setText(snapshot[0])
+        j.d0Edit.setText(snapshot[1])
+        c.ncapSpinBox.setValue(snapshot[2])
+        c.nestedSpinBox.setValue(snapshot[3])
+        for edit, text in zip(c.dcEdits, snapshot[4], strict=False):
+            edit.setText(text)
+        for edit, text in zip(c.dccEdits, snapshot[5], strict=False):
+            edit.setText(text)
+        o.tfEdit.setText(snapshot[6])
+        o.Dcf1Edit.setText(snapshot[7])
+        o.DcoreEdit.setText(snapshot[8])
+
     def _on_scaling_push(self) -> None:
         """Apply the scaling handoff to the solver tabs (cane -> fiber).
 
@@ -391,56 +436,31 @@ class MainWindow(QMainWindow):
         j = self.jacket_tab
         c = self.capillaries_tab
         o = self.optimization_tab
-        snapshot = (
-            j.D0Edit.text(),
-            j.d0Edit.text(),
-            c.ncapSpinBox.value(),
-            c.nestedSpinBox.value(),
-            tuple(e.text() for e in c.dcEdits),
-            tuple(e.text() for e in c.dccEdits),
-            o.tfEdit.text(),
-            o.Dcf1Edit.text(),
-            o.DcoreEdit.text(),
-        )
-
-        def _restore() -> None:
-            j.D0Edit.setText(snapshot[0])
-            j.d0Edit.setText(snapshot[1])
-            c.ncapSpinBox.setValue(snapshot[2])
-            c.nestedSpinBox.setValue(snapshot[3])
-            for edit, text in zip(c.dcEdits, snapshot[4], strict=False):
-                edit.setText(text)
-            for edit, text in zip(c.dccEdits, snapshot[5], strict=False):
-                edit.setText(text)
-            o.tfEdit.setText(snapshot[6])
-            o.Dcf1Edit.setText(snapshot[7])
-            o.DcoreEdit.setText(snapshot[8])
-
-        j.D0Edit.setText(f"{handoff.D0 * 1e3:.10g}")
-        j.d0Edit.setText(f"{handoff.d0 * 1e3:.10g}")
-        c.ncapSpinBox.setValue(handoff.n_cap)
-        c.nestedSpinBox.setValue(len(handoff.D_c0))
-        for edit, dc in zip(c.dcEdits, handoff.D_c0, strict=False):
-            edit.setText(f"{dc * 1e3:.10g}")
-        for edit, dcc in zip(c.dccEdits, handoff.d_c0, strict=False):
-            edit.setText(f"{dcc * 1e3:.10g}")
-        o.tfEdit.setText(f"{handoff.tf * 1e6:.10g}")
-        o.Dcf1Edit.setText(f"{handoff.Dcf1 * 1e6:.10g}")
-        o.DcoreEdit.setText(f"{handoff.Dcore * 1e6:.10g}")
-        try:
-            inputs = self.build_inputs()
-            inputs.validate()
-            opt = self.optimization_tab.to_inputs(inputs.nb_nested)
-            opt.validate(inputs.nb_nested)
-            compute_derived_targets(inputs, opt)
-        except (TypeError, ValueError) as exc:
-            _restore()
-            self._refresh_cross_tab_state()
-            self.statusBar().showMessage(
-                f"Push rejected: {exc} Solver tabs restored."
-            )
-            return
-        self._refresh_cross_tab_state()
+        snapshot = self._snapshot_solver_tabs()
+        with self._batch_update():
+            j.D0Edit.setText(f"{handoff.D0 * 1e3:.10g}")
+            j.d0Edit.setText(f"{handoff.d0 * 1e3:.10g}")
+            c.ncapSpinBox.setValue(handoff.n_cap)
+            c.nestedSpinBox.setValue(len(handoff.D_c0))
+            for edit, dc in zip(c.dcEdits, handoff.D_c0, strict=False):
+                edit.setText(f"{dc * 1e3:.10g}")
+            for edit, dcc in zip(c.dccEdits, handoff.d_c0, strict=False):
+                edit.setText(f"{dcc * 1e3:.10g}")
+            o.tfEdit.setText(f"{handoff.tf * 1e6:.10g}")
+            o.Dcf1Edit.setText(f"{handoff.Dcf1 * 1e6:.10g}")
+            o.DcoreEdit.setText(f"{handoff.Dcore * 1e6:.10g}")
+            try:
+                inputs = self.build_inputs()
+                inputs.validate()
+                opt = self.optimization_tab.to_inputs(inputs.nb_nested)
+                opt.validate(inputs.nb_nested)
+                compute_derived_targets(inputs, opt)
+            except (TypeError, ValueError) as exc:
+                self._restore_solver_tabs(snapshot)
+                self.statusBar().showMessage(
+                    f"Push rejected: {exc} Solver tabs restored."
+                )
+                return
         self.statusBar().showMessage("Scaling pushed to the solver tabs.")
 
     # -- config I/O --------------------------------------------------------------------
@@ -510,14 +530,14 @@ class MainWindow(QMainWindow):
         self._loading_config = True
         try:
             inputs, opt = load_config_json(path)
-            self.parameter_tab.apply_inputs(inputs)
-            self.jacket_tab.apply_inputs(inputs)
-            self.capillaries_tab.apply_inputs(inputs)
-            self.direct_tab.apply_inputs(inputs)
-            if opt is not None:
-                self.optimization_tab.apply_inputs(inputs, opt)
-            self._apply_ui_state(read_ui_state(path))
-            self._refresh_cross_tab_state()
+            with self._batch_update():
+                self.parameter_tab.apply_inputs(inputs)
+                self.jacket_tab.apply_inputs(inputs)
+                self.capillaries_tab.apply_inputs(inputs)
+                self.direct_tab.apply_inputs(inputs)
+                if opt is not None:
+                    self.optimization_tab.apply_inputs(inputs, opt)
+                self._apply_ui_state(read_ui_state(path))
             self.statusBar().showMessage(f"Config loaded from {path}.")
         finally:
             self._loading_config = False
@@ -594,12 +614,12 @@ class MainWindow(QMainWindow):
         nb = self.capillaries_tab.nb_nested
         inputs = default_simulation_inputs(nb)
         opt = default_optimization_inputs(nb)
-        self.parameter_tab.apply_inputs(inputs)
-        self.jacket_tab.apply_inputs(inputs)
-        self.capillaries_tab.apply_inputs(inputs)
-        self.direct_tab.apply_inputs(inputs)
-        self.optimization_tab.apply_inputs(inputs, opt)
-        self._refresh_cross_tab_state()
+        with self._batch_update():
+            self.parameter_tab.apply_inputs(inputs)
+            self.jacket_tab.apply_inputs(inputs)
+            self.capillaries_tab.apply_inputs(inputs)
+            self.direct_tab.apply_inputs(inputs)
+            self.optimization_tab.apply_inputs(inputs, opt)
         self._autosave()
         self.statusBar().showMessage("Defaults restored.")
 

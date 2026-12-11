@@ -86,6 +86,7 @@ def test_self_check_cli_subprocess_returns_zero() -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert "self-check OK" in result.stdout
@@ -110,6 +111,7 @@ def test_generate_icons_writes_valid_ico_and_icns(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
 

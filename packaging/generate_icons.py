@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate multi-resolution app icons for HARF-Drawing packaging.
 
 Converts ``reference/logo.png`` into a square-padded RGBA source and

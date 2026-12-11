@@ -16,14 +16,12 @@ alerts.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QLocale, Qt, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLineEdit,
-    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -33,8 +31,9 @@ from app.widgets.plot_canvas import PlotCanvas
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import (
     RatioBadge,
-    attach_formula_validation,
     make_double_edit,
+    make_formula_edit,
+    make_spin_box,
     read_double,
 )
 from src.models import (
@@ -44,6 +43,7 @@ from src.models import (
     RingSpec,
     SimulationInputs,
     default_ring_specs,
+    m_to_mm,
     mm_to_m,
     r_contact_radius,
 )
@@ -64,14 +64,8 @@ class CapillariesTab(QWidget):
             DEFAULT_GAMMA,
             DEFAULT_VISCOSITY,
         )
-        self.ncapSpinBox = QSpinBox()
-        self.ncapSpinBox.setRange(1, 12)
-        self.ncapSpinBox.setValue(2)
-        self.ncapSpinBox.setLocale(QLocale.c())
-        self.nestedSpinBox = QSpinBox()
-        self.nestedSpinBox.setRange(1, MAX_NESTED_RINGS)
-        self.nestedSpinBox.setValue(1)
-        self.nestedSpinBox.setLocale(QLocale.c())
+        self.ncapSpinBox = make_spin_box(1, 12, 2)
+        self.nestedSpinBox = make_spin_box(1, MAX_NESTED_RINGS, 1)
 
         self.contactBadge = RatioBadge(
             "Rc01 / Rcontact",
@@ -137,23 +131,21 @@ class CapillariesTab(QWidget):
     def _build_ring_group(self, index: int, spec: RingSpec):
         number = index + 1
         dc_edit = make_double_edit(
-            spec.Rc0 * 2e3, 0.0, 1e3,
+            m_to_mm(2.0 * spec.Rc0), 0.0, 1e3,
             tooltip=f"Ring {number} outer diameter Dc0 [{number}] [mm]",
         )
         dcc_edit = make_double_edit(
-            spec.rc0 * 2e3, 0.0, 1e3,
+            m_to_mm(2.0 * spec.rc0), 0.0, 1e3,
             tooltip=f"Ring {number} bore diameter dc0 [{number}] [mm]",
         )
-        # Plain QLineEdits for formulas (no QDoubleValidator, which
-        # would block letters/operators while typing material laws).
-        gamma_edit = QLineEdit()
-        gamma_edit.setToolTip(f"Ring {number} surface tension gamma(T) [N/m]")
-        gamma_edit.setText(DEFAULT_GAMMA)
-        visc_edit = QLineEdit()
-        visc_edit.setToolTip(f"Ring {number} viscosity mu(T) [Pa s]")
-        visc_edit.setText(DEFAULT_VISCOSITY)
-        attach_formula_validation(gamma_edit, ("T",))
-        attach_formula_validation(visc_edit, ("T",))
+        gamma_edit = make_formula_edit(
+            DEFAULT_GAMMA,
+            tooltip=f"Ring {number} surface tension gamma(T) [N/m]",
+        )
+        visc_edit = make_formula_edit(
+            DEFAULT_VISCOSITY,
+            tooltip=f"Ring {number} viscosity mu(T) [Pa s]",
+        )
         badge = RatioBadge(
             f"dc0{number} / Dc0{number}",
             f"Ring {number} bore/outer diameter ratio (must stay < 1).",
@@ -286,8 +278,8 @@ class CapillariesTab(QWidget):
         self.ncapSpinBox.setValue(int(inputs.n_capillaries))
         self.nestedSpinBox.setValue(len(inputs.rings))
         for i, ring in enumerate(inputs.rings):
-            self.dcEdits[i].setText(f"{ring.Rc0 * 2e3:.10g}")
-            self.dccEdits[i].setText(f"{ring.rc0 * 2e3:.10g}")
+            self.dcEdits[i].setText(f"{m_to_mm(2.0 * ring.Rc0):.10g}")
+            self.dccEdits[i].setText(f"{m_to_mm(2.0 * ring.rc0):.10g}")
             self.gammaEdits[i].setText(ring.gamma_expr)
             self.viscEdits[i].setText(ring.viscosity_expr)
         self.apply_nested_state()

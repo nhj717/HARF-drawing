@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLineEdit,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -29,8 +28,8 @@ from app.widgets.plot_canvas import PlotCanvas
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import (
     RatioBadge,
-    attach_formula_validation,
     make_double_edit,
+    make_formula_edit,
     read_double,
 )
 from src.models import (
@@ -40,6 +39,7 @@ from src.models import (
     DEFAULT_RHO,
     DEFAULT_VISCOSITY,
     SimulationInputs,
+    m_to_mm,
     mm_to_m,
 )
 
@@ -79,28 +79,23 @@ class JacketTab(QWidget):
         form.addRow("Bore diameter d0 [mm]", self.d0Edit)
         form.addRow(self.dRatioBadge)
 
-        # Formula boxes are plain QLineEdits: a QDoubleValidator would
-        # swallow letters and operators while typing laws like
-        # ``10^(-7.946)*exp(66337/T)``.
-        self.rhoEdit = QLineEdit()
-        self.rhoEdit.setToolTip("Jacket density rho(T) [kg m-3]")
-        self.rhoEdit.setText(DEFAULT_RHO)
-        self.gammaEdit = QLineEdit()
-        self.gammaEdit.setToolTip("Surface tension gamma(T) [N m-1]")
-        self.gammaEdit.setText(DEFAULT_GAMMA)
-        self.cpEdit = QLineEdit()
-        self.cpEdit.setToolTip("Heat capacity Cp(T) [J kg-1 K-1]")
-        self.cpEdit.setText(DEFAULT_CP)
-        self.viscosityEdit = QLineEdit()
-        self.viscosityEdit.setToolTip(
-            "Dynamic viscosity mu(T) [Pa s] (positive)"
+        self.rhoEdit = make_formula_edit(
+            DEFAULT_RHO, tooltip="Jacket density rho(T) [kg m-3]"
         )
-        self.viscosityEdit.setText(DEFAULT_VISCOSITY)
-        self.alphaEdit = QLineEdit()
-        self.alphaEdit.setToolTip(
-            "Total hemispherical absorptivity alpha(T)"
+        self.gammaEdit = make_formula_edit(
+            DEFAULT_GAMMA, tooltip="Surface tension gamma(T) [N m-1]"
         )
-        self.alphaEdit.setText(DEFAULT_ALPHA)
+        self.cpEdit = make_formula_edit(
+            DEFAULT_CP, tooltip="Heat capacity Cp(T) [J kg-1 K-1]"
+        )
+        self.viscosityEdit = make_formula_edit(
+            DEFAULT_VISCOSITY,
+            tooltip="Dynamic viscosity mu(T) [Pa s] (positive)",
+        )
+        self.alphaEdit = make_formula_edit(
+            DEFAULT_ALPHA,
+            tooltip="Total hemispherical absorptivity alpha(T)",
+        )
 
         material_box = QGroupBox("Material laws (expressions of T in K)")
         form = QFormLayout(material_box)
@@ -150,7 +145,6 @@ class JacketTab(QWidget):
             self.rhoEdit, self.gammaEdit,
             self.cpEdit, self.viscosityEdit, self.alphaEdit,
         ):
-            attach_formula_validation(edit, ("T",))
             edit.textChanged.connect(self.expressions_changed)
 
         self._update_geometry_badge()
@@ -225,8 +219,8 @@ class JacketTab(QWidget):
         }
 
     def apply_inputs(self, inputs: SimulationInputs) -> None:
-        self.D0Edit.setText(f"{inputs.R0 * 2e3:.10g}")
-        self.d0Edit.setText(f"{inputs.r0 * 2e3:.10g}")
+        self.D0Edit.setText(f"{m_to_mm(2.0 * inputs.R0):.10g}")
+        self.d0Edit.setText(f"{m_to_mm(2.0 * inputs.r0):.10g}")
         self.rhoEdit.setText(inputs.rho_expr)
         self.gammaEdit.setText(inputs.gamma_expr)
         self.cpEdit.setText(inputs.cp_expr)

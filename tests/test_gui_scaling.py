@@ -15,6 +15,7 @@ from matplotlib.colors import to_hex
 from matplotlib.patches import Circle, Wedge
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -27,7 +28,6 @@ from app.main_window import MainWindow
 from app.tabs.tab_scaling import (
     MODE_BACKCALC,
     MODE_FORWARD,
-    SUBMODE_FIXED_JACKET,
     ScalingTab,
 )
 from app.widgets.plot_canvas import SCHEMATIC_VIEW
@@ -174,7 +174,6 @@ def test_scaling_tab_back_calc_recovers_preset(qapp, make_window) -> None:
     win = make_window()
     s = win.scaling_tab
     s.modeCombo.setCurrentText(MODE_BACKCALC)
-    s.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
     assert read_double(s.odcEdit) == pytest.approx(3.8, rel=1e-6)
     assert read_double(s.dcorecEdit) == pytest.approx(1.4, rel=1e-6)
     assert read_double(s.dcEdits[0]) == pytest.approx(0.45, rel=1e-6)
@@ -330,7 +329,14 @@ def test_scaling_persistence_round_trip_forward(
     assert "Direction: Cane → Stack" in s.caneStackMetaLabel.text()
     before = s.collect_state()
     assert "s_stack" in before
-    for legacy in ("preset", "unit", "stack_spec", "stack_param"):
+    for legacy in (
+        "preset",
+        "unit",
+        "submode",
+        "tsleeve",
+        "stack_spec",
+        "stack_param",
+    ):
         assert legacy not in before
     cleanup_widget(qapp, win)
 
@@ -513,6 +519,8 @@ def test_scaling_legacy_config_migration(qapp, tmp_path, make_window) -> None:
     del scaling["stack_computed"]
     del scaling["s_stack"]
     scaling["preset"] = 2
+    scaling["submode"] = "Manual S_j (+ t_sleeve)"
+    scaling["tsleeve"] = "0.5"
     scaling["stack_spec"] = "ID_stack"
     scaling["stack_param"] = "3.1"
 
@@ -521,6 +529,8 @@ def test_scaling_legacy_config_migration(qapp, tmp_path, make_window) -> None:
     cfg.write_text(json.dumps(payload))
     win2 = make_window(config_path=cfg)
     t = win2.scaling_tab
+    assert "submode" not in t.collect_state()
+    assert "tsleeve" not in t.collect_state()
     assert t.sieEdit.text() == "1.71"
     assert read_double(t.odcEdit) == pytest.approx(0.0038, rel=1e-6)
     assert read_double(t.odjEdit) == pytest.approx(0.01, rel=1e-6)
@@ -854,9 +864,12 @@ def test_scaling_backcalc_hides_submode_and_reorders(
 
     s.modeCombo.setCurrentText(MODE_BACKCALC)
     qapp.processEvents()
-    assert s.subModeCombo.isHidden()
-    assert s.tSleeveEdit.isHidden()
-    assert s.subModeCombo.currentText() == SUBMODE_FIXED_JACKET
+    assert not hasattr(s, "subModeCombo")
+    assert not hasattr(s, "tSleeveEdit")
+    assert not s.odcEdit.isReadOnly()
+    assert s.dcorecEdit.isReadOnly()
+    assert all(e.isReadOnly() for e in s.dcEdits)
+    assert all(e.isReadOnly() for e in s.tcEdits)
     back = order((s.fiberBox, s.factorsBox, s.jacketBox, s.caneBox))
     assert back == sorted(back)
     assert back[0] < s.left_layout.indexOf(s.stackBox)
@@ -867,6 +880,9 @@ def test_scaling_backcalc_hides_submode_and_reorders(
 
     s.modeCombo.setCurrentText(MODE_FORWARD)
     qapp.processEvents()
+    assert not s.dcorecEdit.isReadOnly()
+    assert not any(e.isReadOnly() for e in s.dcEdits)
+    assert not any(e.isReadOnly() for e in s.tcEdits)
     fwd = order((s.caneBox, s.jacketBox, s.factorsBox, s.fiberBox))
     assert fwd == sorted(fwd)
 
@@ -1303,3 +1319,45 @@ def test_scaling_cane_stack_table_nested_reset(qapp, make_window) -> None:
         "ID_c1 (mm)", "OD_c1 (mm)", "ID_c1/OD_c1", "thickness_c1 (mm)",
         "ID_c2 (mm)", "OD_c2 (mm)", "ID_c2/OD_c2", "thickness_c2 (mm)",
     ]
+
+
+def test_scaling_odc_decimal_typing_in_backcalc_and_forward(
+    qapp, make_window
+) -> None:
+    """Typing decimals into OD_c preserves partial text in both modes."""
+    win = make_window()
+    s = win.scaling_tab
+    for mode in (MODE_FORWARD, MODE_BACKCALC):
+        s.modeCombo.setCurrentText(mode)
+        qapp.processEvents()
+        is_backcalc = mode == MODE_BACKCALC
+        assert not s.odcEdit.isReadOnly()
+        assert s.dcorecEdit.isReadOnly() is is_backcalc
+        assert s.dcEdits[0].isReadOnly() is is_backcalc
+        assert s.tcEdits[0].isReadOnly() is is_backcalc
+
+        for sample in ("3.5", "3.05", "0.75"):
+            s.odcEdit.clear()
+            s.odcEdit.setFocus()
+            for idx, ch in enumerate(sample):
+                QTest.keyClicks(s.odcEdit, ch)
+                qapp.processEvents()
+                if sample[: idx + 1] == "3.":
+                    assert s.odcEdit.text() == "3."
+            assert s.odcEdit.text() == sample
+
+
+def test_scaling_nested_fiber_defaults_in_micrometers(qapp) -> None:
+    """Rings 2 & 3 on fresh startup initialize with µm fiber defaults."""
+    s = ScalingTab()
+    try:
+        s.nestedSpinBox.setValue(2)
+        qapp.processEvents()
+        assert read_double(s.dfEdits[1]) == pytest.approx(13.0)
+        assert read_double(s.tfEdits[1]) == pytest.approx(0.2)
+        s.nestedSpinBox.setValue(3)
+        qapp.processEvents()
+        assert read_double(s.dfEdits[2]) == pytest.approx(6.5)
+        assert read_double(s.tfEdits[2]) == pytest.approx(0.1)
+    finally:
+        cleanup_widget(qapp, s)

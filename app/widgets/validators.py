@@ -12,8 +12,8 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QLocale
-from PySide6.QtGui import QDoubleValidator, QIntValidator
-from PySide6.QtWidgets import QLabel, QLineEdit
+from PySide6.QtGui import QDoubleValidator
+from PySide6.QtWidgets import QLabel, QLineEdit, QSpinBox
 
 from app.theme import GREEN, RED, TEXT_MUTED
 from src.expressions import CompiledExpression, ExpressionError
@@ -24,35 +24,44 @@ __all__ = [
     "NEUTRAL_COLOR",
     "RatioBadge",
     "attach_formula_validation",
+    "badge_stylesheet",
     "make_double_edit",
-    "make_int_edit",
+    "make_formula_edit",
+    "make_spin_box",
     "read_double",
-    "read_int",
 ]
 
 GOOD_COLOR = GREEN  # neon green #00e676
 BAD_COLOR = RED  # neon red #ff5252
 NEUTRAL_COLOR = TEXT_MUTED
 
-_GOOD_SS = (
-    f"color: {GOOD_COLOR}; background: rgba(0, 230, 118, 0.10); "
-    f"border: 1px solid {GOOD_COLOR}; border-radius: 3px; "
-    "padding: 1px 8px; font-weight: bold;"
-)
-_BAD_SS = (
-    f"color: {BAD_COLOR}; background: rgba(255, 82, 82, 0.10); "
-    f"border: 1px solid {BAD_COLOR}; border-radius: 3px; "
-    "padding: 1px 8px; font-weight: bold;"
-)
-_NEUTRAL_SS = (
-    f"color: {NEUTRAL_COLOR}; border: 1px solid #3a494a; "
-    "border-radius: 3px; padding: 1px 8px;"
-)
-_DISABLED_SS = (
-    f"color: {NEUTRAL_COLOR}; background: rgba(10, 14, 24, 0.65); "
-    "border: 1px dashed #3a494a; border-radius: 3px; "
-    "padding: 1px 8px; font-weight: bold;"
-)
+_BADGE_STYLES = {
+    "good": (
+        f"color: {GOOD_COLOR}; background: rgba(0, 230, 118, 0.10); "
+        f"border: 1px solid {GOOD_COLOR}; border-radius: 3px; "
+        "padding: 1px 8px; font-weight: bold;"
+    ),
+    "bad": (
+        f"color: {BAD_COLOR}; background: rgba(255, 82, 82, 0.10); "
+        f"border: 1px solid {BAD_COLOR}; border-radius: 3px; "
+        "padding: 1px 8px; font-weight: bold;"
+    ),
+    "bad_plain": f"color: {BAD_COLOR}; font-weight: bold;",
+    "neutral": (
+        f"color: {NEUTRAL_COLOR}; border: 1px solid #3a494a; "
+        "border-radius: 3px; padding: 1px 8px;"
+    ),
+    "disabled": (
+        f"color: {NEUTRAL_COLOR}; background: rgba(10, 14, 24, 0.65); "
+        "border: 1px dashed #3a494a; border-radius: 3px; "
+        "padding: 1px 8px; font-weight: bold;"
+    ),
+}
+
+
+def badge_stylesheet(state: str) -> str:
+    """Return chip QSS for ``good``, ``bad``, ``neutral``, ``disabled``."""
+    return _BADGE_STYLES.get(state, _BADGE_STYLES["neutral"])
 
 
 class RatioBadge(QLabel):
@@ -64,13 +73,15 @@ class RatioBadge(QLabel):
         self.ratio: float | None = None
         self.is_ok: bool | None = None
         self.setToolTip(tooltip or label)
-        self._ss = _NEUTRAL_SS
-        self.setStyleSheet(_NEUTRAL_SS)
+        self._ss = badge_stylesheet("neutral")
+        self.setStyleSheet(self._ss)
 
     def setEnabled(self, enabled: bool) -> None:  # (Qt override)
         """Toggle the badge and swap to a visually-locked style when off."""
         super().setEnabled(bool(enabled))
-        self.setStyleSheet(_DISABLED_SS if not enabled else self._ss)
+        self.setStyleSheet(
+            badge_stylesheet("disabled") if not enabled else self._ss
+        )
 
     def set_ratio(self, numerator: float, denominator: float) -> float | None:
         """Update the badge from the current values; returns the ratio."""
@@ -87,10 +98,10 @@ class RatioBadge(QLabel):
         self.is_ok = self.ratio is not None and self.ratio < 1.0
         if self.ratio is None:
             self.setText(f"{self._label} = invalid")
-            self._ss = f"color: {BAD_COLOR}; font-weight: bold;"
+            self._ss = badge_stylesheet("bad_plain")
         else:
             self.setText(f"{self._label} = {self.ratio:.3f}")
-            self._ss = _GOOD_SS if self.is_ok else _BAD_SS
+            self._ss = badge_stylesheet("good" if self.is_ok else "bad")
         if self.isEnabled():
             self.setStyleSheet(self._ss)
         return self.ratio
@@ -100,7 +111,7 @@ class RatioBadge(QLabel):
         self.ratio = None
         self.is_ok = None
         self.setText(f"{self._label} = --")
-        self._ss = _NEUTRAL_SS
+        self._ss = badge_stylesheet("neutral")
         if self.isEnabled():
             self.setStyleSheet(self._ss)
 
@@ -121,23 +132,41 @@ def make_double_edit(
     """
     edit = QLineEdit(f"{float(value):.10g}", parent)
     validator = QDoubleValidator(minimum, maximum, decimals, edit)
-    validator.setNotation(QDoubleValidator.StandardNotation)
+    validator.setNotation(QDoubleValidator.Notation.ScientificNotation)
     c_loc = QLocale.c()
     c_loc.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
     validator.setLocale(c_loc)
     edit.setLocale(c_loc)
+    edit.setValidator(validator)
     if tooltip:
         edit.setToolTip(tooltip)
     return edit
 
 
-def make_int_edit(
-    value: int, minimum: int = 0, maximum: int = 1000, parent=None
+def make_formula_edit(
+    default: str,
+    variables: tuple[str, ...] = ("T",),
+    tooltip: str = "",
+    parent=None,
 ) -> QLineEdit:
-    """A numeric line edit restricted to integers."""
-    edit = QLineEdit(str(int(value)), parent)
-    edit.setValidator(QIntValidator(minimum, maximum, edit))
+    """Plain ``QLineEdit`` with live expression validation (no validator)."""
+    edit = QLineEdit(parent)
+    if tooltip:
+        edit.setToolTip(tooltip)
+    edit.setText(default)
+    attach_formula_validation(edit, variables)
     return edit
+
+
+def make_spin_box(
+    minimum: int, maximum: int, value: int, parent=None
+) -> QSpinBox:
+    """C-locale ``QSpinBox`` initialized with range and default value."""
+    spin = QSpinBox(parent)
+    spin.setRange(minimum, maximum)
+    spin.setValue(value)
+    spin.setLocale(QLocale.c())
+    return spin
 
 
 def read_double(edit: QLineEdit, default: float = 0.0) -> float:
@@ -147,14 +176,6 @@ def read_double(edit: QLineEdit, default: float = 0.0) -> float:
     except ValueError:
         return float(default)
     return value if math.isfinite(value) else float(default)
-
-
-def read_int(edit: QLineEdit, default: int = 1) -> int:
-    """Parse the edit text as an integer, falling back to ``default``."""
-    try:
-        return round(float(edit.text()))
-    except ValueError:
-        return int(default)
 
 
 def attach_formula_validation(

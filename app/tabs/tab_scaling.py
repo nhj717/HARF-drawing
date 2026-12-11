@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextlib
 import math
 
-from PySide6.QtCore import QLocale, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
-    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -44,11 +43,16 @@ from PySide6.QtWidgets import (
 )
 
 from app.dialogs.sem_inspector import SemApplyPayload
-from app.theme import GREEN, RED, TEXT_MUTED
+from app.theme import GREEN, RED
 from app.widgets.cross_section_canvas import CrossSectionCanvas
 from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.scroll import wrap_scroll
-from app.widgets.validators import make_double_edit, read_double
+from app.widgets.validators import (
+    badge_stylesheet,
+    make_double_edit,
+    make_spin_box,
+    read_double,
+)
 from src.models import MAX_NESTED_RINGS
 from src.scaling import (
     CO_FED_VACUUM,
@@ -78,16 +82,12 @@ from src.sem_metrology import (
 __all__ = [
     "MODE_BACKCALC",
     "MODE_FORWARD",
-    "SUBMODE_FIXED_JACKET",
-    "SUBMODE_MANUAL_SJ",
     "ScalingTab",
 ]
 
 
 MODE_FORWARD = "Forward (cane -> fiber)"
 MODE_BACKCALC = "Back-calc (fiber -> cane)"
-SUBMODE_FIXED_JACKET = "Fixed jacket (OD_c given)"
-SUBMODE_MANUAL_SJ = "Manual S_j (+ t_sleeve)"
 
 _COUPLING_ITEMS: tuple[tuple[str, CouplingMode], ...] = (
     ("Fed vacuum (area conserved)", CO_FED_VACUUM),
@@ -113,12 +113,18 @@ _STAGE_HEADERS: tuple[str, ...] = (
 )
 _STAGE_HEADER_TOOLTIPS: tuple[str, ...] = (
     "Stage E — starting cane geometry inside the jacket bore [mm].",
-    "Stage F — the whole cane drawn down by the factor S_c "
-    "(every diameter divided by S_c) [mm].",
-    "Stage G — ring-1 bore inflated / elongated by S_ie "
-    "(envelope multiplied by S_ie) [mm].",
-    "Stage H — every capillary expanded by its factor S_ce,i "
-    "(bores multiplied by S_ce) [mm].",
+    (
+        "Stage F — the whole cane drawn down by the factor S_c "
+        "(every diameter divided by S_c) [mm]."
+    ),
+    (
+        "Stage G — ring-1 bore inflated / elongated by S_ie "
+        "(envelope multiplied by S_ie) [mm]."
+    ),
+    (
+        "Stage H — every capillary expanded by its factor S_ce,i "
+        "(bores multiplied by S_ce) [mm]."
+    ),
     "Stage I — the final fiber geometry (desired or achieved) [µm].",
 )
 
@@ -249,6 +255,38 @@ def _stage_row_value(stage: StageGeometry, attr: str) -> float:
         return math.nan
 
 
+def _set_table_cell(
+    table: QTableWidget, row: int, col: int, text: str
+) -> None:
+    """Update an existing table cell in place or create it lazily."""
+    item = table.item(row, col)
+    if item is None:
+        table.setItem(row, col, QTableWidgetItem(text))
+    else:
+        item.setText(text)
+
+
+def _fit_table_min_height(table: QTableWidget) -> None:
+    """Reserve header + all rows so tables do not collapse inside scroll."""
+    min_h = (
+        table.horizontalHeader().sizeHint().height()
+        + table.verticalHeader().defaultSectionSize() * table.rowCount()
+        + 4
+    )
+    table.setMinimumHeight(int(min_h))
+
+
+def _scale_numeric_str(text: object, factor: float) -> object:
+    """Scale a finite numeric string for legacy unit migration."""
+    if not isinstance(text, str):
+        return text
+    try:
+        value = float(text)
+    except ValueError:
+        return text
+    return f"{value * factor:.10g}" if math.isfinite(value) else text
+
+
 class _FlagBadge(QLabel):
     """Compact OK / FAIL / ``--`` chip for one feasibility flag."""
 
@@ -263,24 +301,13 @@ class _FlagBadge(QLabel):
         self.is_ok = ok
         if ok is None:
             self.setText(f"{self._label}: --")
-            self.setStyleSheet(
-                f"color: {TEXT_MUTED}; border: 1px solid #3a494a; "
-                "border-radius: 3px; padding: 1px 8px;"
-            )
+            self.setStyleSheet(badge_stylesheet("neutral"))
         elif ok:
             self.setText(f"{self._label}: OK")
-            self.setStyleSheet(
-                f"color: {GREEN}; background: rgba(0, 230, 118, 0.10); "
-                f"border: 1px solid {GREEN}; border-radius: 3px; "
-                "padding: 1px 8px; font-weight: bold;"
-            )
+            self.setStyleSheet(badge_stylesheet("good"))
         else:
             self.setText(f"{self._label}: FAIL")
-            self.setStyleSheet(
-                f"color: {RED}; background: rgba(255, 82, 82, 0.10); "
-                f"border: 1px solid {RED}; border-radius: 3px; "
-                "padding: 1px 8px; font-weight: bold;"
-            )
+            self.setStyleSheet(badge_stylesheet("bad"))
 
 
 class ScalingTab(QWidget):
@@ -318,14 +345,8 @@ class ScalingTab(QWidget):
         self.couplingCombo = QComboBox()
         for text, _mode in _COUPLING_ITEMS:
             self.couplingCombo.addItem(text)
-        self.ncapSpinBox = QSpinBox()
-        self.ncapSpinBox.setRange(1, 12)
-        self.ncapSpinBox.setValue(6)
-        self.ncapSpinBox.setLocale(QLocale.c())
-        self.nestedSpinBox = QSpinBox()
-        self.nestedSpinBox.setRange(1, MAX_NESTED_RINGS)
-        self.nestedSpinBox.setValue(1)
-        self.nestedSpinBox.setLocale(QLocale.c())
+        self.ncapSpinBox = make_spin_box(1, 12, 6)
+        self.nestedSpinBox = make_spin_box(1, MAX_NESTED_RINGS, 1)
 
         # -- cane edits ----------------------------------------------------
         self.odcEdit = make_double_edit(
@@ -380,23 +401,27 @@ class ScalingTab(QWidget):
 
         # -- fiber edits ---------------------------------------------------
         self.dfEdit = make_double_edit(
-            0.26, 0.0, 1e3, tooltip="Fiber outer diameter D_f"
+            260.0, 0.0, 1e6, tooltip="Fiber outer diameter D_f"
         )
         self.dcorefEdit = make_double_edit(
-            0.04, 0.0, 1e3, tooltip="Fiber core diameter D_core_f"
+            40.0, 0.0, 1e6, tooltip="Fiber core diameter D_core_f"
         )
         self.dfEdits = [
             make_double_edit(
-                v, 0.0, 1e3, tooltip=f"Ring {i + 1} fiber bore d_f,{i + 1}"
+                v, 0.0, 1e6, tooltip=f"Ring {i + 1} fiber bore d_f,{i + 1}"
             )
-            for i, v in enumerate((0.026, 0.013, 0.0065))
+            for i, v in enumerate((26.0, 13.0, 6.5))
         ]
         self.tfEdits = [
             make_double_edit(
-                v, 0.0, 1e3, tooltip=f"Ring {i + 1} fiber wall t_f,{i + 1}"
+                v, 0.0, 1e6, tooltip=f"Ring {i + 1} fiber wall t_f,{i + 1}"
             )
-            for i, v in enumerate((0.0003, 0.0002, 0.0001))
+            for i, v in enumerate((0.3, 0.2, 0.1))
         ]
+        self._cane_base_tooltips = {
+            edit: edit.toolTip()
+            for edit in (self.dcorecEdit, *self.dcEdits, *self.tcEdits)
+        }
 
         # -- cane image import button ------------------------------------------
         self.importCaneSemButton = QPushButton("Import Cane Image")
@@ -405,21 +430,6 @@ class ScalingTab(QWidget):
             "geometry and apply it to this tab"
         )
         self.importCaneSemLabel = QLabel("SEM import")
-
-        # -- back-calc / stack widgets ---------------------------------------
-        # Back-calculation always runs the FIXED_JACKET sub-mode
-        # (fixed jacket + OD_c given): the sub-mode combo and the
-        # manual-S_j sleeve edit remain as hidden, backward-compatible
-        # attributes (pinned to FIXED_JACKET, never shown).
-        self.subModeCombo = QComboBox()
-        self.subModeCombo.addItems((SUBMODE_FIXED_JACKET, SUBMODE_MANUAL_SJ))
-        self.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
-        self.subModeCombo.hide()
-        self.tSleeveEdit = make_double_edit(
-            0.5, 0.0, 1e3,
-            tooltip="Cane sleeve wall t_sleeve (manual S_j sub-mode)",
-        )
-        self.tSleeveEdit.hide()
         self.stackParamLabel = QLabel("S_stack (–)")
         self.stackParamLabel.setToolTip(
             "Stage-1 stack draw-down ratio S_stack: every cane length "
@@ -484,15 +494,7 @@ class ScalingTab(QWidget):
         self.stageTable.horizontalHeader().setStretchLastSection(True)
         self.stageTable.horizontalHeader().setMinimumHeight(40)
         self.stageTable.setColumnWidth(0, 150)
-        # Inside the scrollable right pane the table must never collapse
-        # into a tiny squished box: reserve the header + every row.
-        table_min_h = (
-            self.stageTable.horizontalHeader().sizeHint().height()
-            + self.stageTable.verticalHeader().defaultSectionSize()
-            * self.stageTable.rowCount()
-            + 4
-        )
-        self.stageTable.setMinimumHeight(int(table_min_h))
+        _fit_table_min_height(self.stageTable)
         table_layout.addWidget(self.stageTable)
 
         # -- canvases ----------------------------------------------------------
@@ -638,7 +640,7 @@ class ScalingTab(QWidget):
             self.odcEdit, self.dcorecEdit, *self.dcEdits, *self.tcEdits,
             self.odjEdit, self.idjEdit, self.sjEdit, self.sieEdit,
             *self.sceEdits, self.dfEdit, self.dcorefEdit, *self.dfEdits,
-            *self.tfEdits, self.tSleeveEdit, self.stackParamEdit,
+            *self.tfEdits, self.stackParamEdit,
             self.sieStEdit, *self.scestEdits,
         ):
             edit.textChanged.connect(lambda _text: self._recompute())
@@ -758,24 +760,47 @@ class ScalingTab(QWidget):
             return fiber
         return None
 
+    def _write_cane_edits(
+        self, cane: CaneGeometry, *, write_odc: bool = True
+    ) -> None:
+        sc = _MM_SCALE
+        if write_odc:
+            self.odcEdit.setText(f"{cane.OD_c / sc:.10g}")
+        self.dcorecEdit.setText(f"{cane.D_core_c / sc:.10g}")
+        for i, (d, t) in enumerate(zip(cane.d_c, cane.t_c, strict=True)):
+            self.dcEdits[i].setText(f"{d / sc:.10g}")
+            self.tcEdits[i].setText(f"{t / sc:.10g}")
+
+    def _write_jacket_edits(self, jacket: JacketGeometry) -> None:
+        self.odjEdit.setText(f"{jacket.OD_j / _MM_SCALE:.10g}")
+        self.idjEdit.setText(f"{jacket.ID_j / _MM_SCALE:.10g}")
+
+    def _write_fiber_edits(self, fiber: FiberGeometry) -> None:
+        self.dfEdit.setText(f"{fiber.D_f / _UM_SCALE:.10g}")
+        self.dcorefEdit.setText(f"{fiber.D_core_f / _UM_SCALE:.10g}")
+        for i, (d, t) in enumerate(zip(fiber.d_f, fiber.t_f, strict=True)):
+            self.dfEdits[i].setText(f"{d / _UM_SCALE:.10g}")
+            self.tfEdits[i].setText(f"{t / _UM_SCALE:.10g}")
+
+    def _write_factor_edits(self, factors: ScalingFactors) -> None:
+        self.sjEdit.setText(f"{factors.S_j:.2f}")
+        self.sieEdit.setText(f"{factors.S_ie:.10g}")
+        for i, s in enumerate(factors.S_ce):
+            self.sceEdits[i].setText(f"{s:.10g}")
+
     def _fill_cane(
         self,
         cane: CaneGeometry,
         odj: float | None = None,
         sj: float | None = None,
+        *,
+        write_odc: bool = True,
     ) -> None:
         """Write a solved cane (and optional jacket / S_j) into the edits."""
-        sc = _MM_SCALE
         with self._guard():
-            self.odcEdit.setText(f"{cane.OD_c / sc:.10g}")
-            self.dcorecEdit.setText(f"{cane.D_core_c / sc:.10g}")
-            for i, (d, t) in enumerate(
-                zip(cane.d_c, cane.t_c, strict=True)
-            ):
-                self.dcEdits[i].setText(f"{d / sc:.10g}")
-                self.tcEdits[i].setText(f"{t / sc:.10g}")
+            self._write_cane_edits(cane, write_odc=write_odc)
             if odj is not None:
-                self.odjEdit.setText(f"{odj / sc:.10g}")
+                self.odjEdit.setText(f"{odj / _MM_SCALE:.10g}")
             if sj is not None:
                 self.sjEdit.setText(f"{sj:.2f}")
 
@@ -794,18 +819,18 @@ class ScalingTab(QWidget):
         ):
             for i, edit in enumerate(group):
                 edit.setEnabled(i < nb)
-        self._apply_sj_gating()
+        self._apply_mode_gating()
 
-    def _apply_sj_gating(self) -> None:
-        """Gate the S_j slider / edit on the active mode.
+    def _apply_mode_gating(self) -> None:
+        """Gate controls on Forward vs Back-calc mode.
 
-        Back-calc solves S_j from the target fiber (FIXED_JACKET),
-        so the controls stay read-only there — they still update
-        live via :meth:`_fill_cane` (which writes both the edit and
-        the paired slider).  Forward keeps them interactive.
+        Back-calc solves ``S_j``, ``D_core_c``, ``d_c`` and ``t_c``
+        from Target Fiber + Jacket + ``OD_c``: keep ``odcEdit``
+        editable, mark computed cane outputs read-only, disable the
+        ``S_j`` controls, and hide cane SEM import.
         """
         backcalc = self.modeCombo.currentText() == MODE_BACKCALC
-        tooltip = (
+        sj_tooltip = (
             "S_j is computed automatically from the Target Fiber, "
             "Jacket, OD_c, S_ie and S_ce,i in Back-calc mode"
             if backcalc
@@ -813,9 +838,17 @@ class ScalingTab(QWidget):
         )
         for widget in (self.sjSlider, self.sjEdit):
             widget.setEnabled(not backcalc)
-            widget.setToolTip(tooltip)
-        # Back-calc targets the fiber, so importing a cane micrograph
-        # is meaningless there: hide the whole SEM import row.
+            widget.setToolTip(sj_tooltip)
+        self.odcEdit.setReadOnly(False)
+        for edit, base_tip in self._cane_base_tooltips.items():
+            edit.setReadOnly(backcalc)
+            edit.setToolTip(
+                f"{base_tip} (computed from Target Fiber in Back-calc mode)"
+                if backcalc
+                else base_tip
+            )
+            edit.style().unpolish(edit)
+            edit.style().polish(edit)
         for widget in (self.importCaneSemButton, self.importCaneSemLabel):
             widget.setVisible(not backcalc)
 
@@ -835,7 +868,7 @@ class ScalingTab(QWidget):
     def _on_mode(self, mode: str) -> None:
         backcalc = mode == MODE_BACKCALC
         self._reorder_left_pane(backcalc)
-        self._apply_sj_gating()
+        self._apply_mode_gating()
         self._refresh_titles()
         self._recompute()
 
@@ -893,35 +926,11 @@ class ScalingTab(QWidget):
             )
             self.ncapSpinBox.setValue(preset.cane.n_cap)
             self.nestedSpinBox.setValue(len(preset.cane.d_c))
-            self.odcEdit.setText(f"{preset.cane.OD_c / _MM_SCALE:.10g}")
-            self.dcorecEdit.setText(
-                f"{preset.cane.D_core_c / _MM_SCALE:.10g}"
-            )
-            for i, (d, t) in enumerate(
-                zip(preset.cane.d_c, preset.cane.t_c, strict=True)
-            ):
-                self.dcEdits[i].setText(f"{d / _MM_SCALE:.10g}")
-                self.tcEdits[i].setText(f"{t / _MM_SCALE:.10g}")
-            self.odjEdit.setText(
-                f"{preset.jacket.OD_j / _MM_SCALE:.10g}"
-            )
-            self.idjEdit.setText(
-                f"{preset.jacket.ID_j / _MM_SCALE:.10g}"
-            )
-            self.sjEdit.setText(f"{preset.factors.S_j:.2f}")
-            self.sieEdit.setText(f"{preset.factors.S_ie:.10g}")
-            for i, s in enumerate(preset.factors.S_ce):
-                self.sceEdits[i].setText(f"{s:.10g}")
+            self._write_cane_edits(preset.cane)
+            self._write_jacket_edits(preset.jacket)
+            self._write_factor_edits(preset.factors)
             if fiber is not None:
-                self.dfEdit.setText(f"{fiber.D_f / _UM_SCALE:.10g}")
-                self.dcorefEdit.setText(
-                    f"{fiber.D_core_f / _UM_SCALE:.10g}"
-                )
-                for i, (d, t) in enumerate(
-                    zip(fiber.d_f, fiber.t_f, strict=True)
-                ):
-                    self.dfEdits[i].setText(f"{d / _UM_SCALE:.10g}")
-                    self.tfEdits[i].setText(f"{t / _UM_SCALE:.10g}")
+                self._write_fiber_edits(fiber)
         self._refresh_titles()
         self._apply_gating(len(preset.cane.d_c))
         self._recompute()
@@ -946,6 +955,9 @@ class ScalingTab(QWidget):
         self._stack_direction = "Cane → Stack"
         self._stack_cane = self._read_cane()
         self._render_cane_stack_table()
+        self._set_status(
+            f"Stage-1 stack computed (S_stack = {stack.S_stack:.4g}).", True
+        )
         self.state_changed.emit()
 
     def _render_cane_stack_table(self) -> None:
@@ -1012,11 +1024,7 @@ class ScalingTab(QWidget):
         table.setRowCount(len(labels))
         for r, label in enumerate(labels):
             for c, text in enumerate((label, stack_vals[r], cane_vals[r])):
-                item = table.item(r, c)
-                if item is None:
-                    table.setItem(r, c, QTableWidgetItem(text))
-                else:
-                    item.setText(text)
+                _set_table_cell(table, r, c, text)
         if populated and self._stack_direction is not None:
             sce = ", ".join(
                 f"{v:.4g}" for v in stack.S_ce_st[:n_ring]
@@ -1031,14 +1039,7 @@ class ScalingTab(QWidget):
             self.caneStackMetaLabel.setText(
                 "Click 'Cane -> Stack' to populate."
             )
-        # Reserve the header + every row so the table never collapses
-        # into a squished box inside the scrollable right pane.
-        min_h = (
-            table.horizontalHeader().sizeHint().height()
-            + table.verticalHeader().defaultSectionSize() * len(labels)
-            + 4
-        )
-        table.setMinimumHeight(int(min_h))
+        _fit_table_min_height(table)
 
     # -- computation ----------------------------------------------------------
     def _recompute(self) -> None:
@@ -1095,7 +1096,7 @@ class ScalingTab(QWidget):
             S_c if coupling is CO_FED_VACUUM
             else S_c * jacket.ID_j / od_c_read
         )
-        self._fill_cane(cane, sj=sj_edit)
+        self._fill_cane(cane, sj=sj_edit, write_odc=False)
         factors = ScalingFactors(
             S_j=sj_edit, S_ie=sie, S_ce=sce, coupling=coupling
         )
@@ -1144,12 +1145,7 @@ class ScalingTab(QWidget):
                 number = _stage_row_value(result.stages[name], attr)
                 if is_length:
                     number *= 1e6 if name == "I" else 1e3
-                text = _cs_number(number)
-                item = self.stageTable.item(r, c)
-                if item is None:
-                    self.stageTable.setItem(r, c, QTableWidgetItem(text))
-                else:
-                    item.setText(text)
+                _set_table_cell(self.stageTable, r, c, _cs_number(number))
 
     def _update_canvases(self, result: ScalingResult) -> None:
         # Fixed per-section units: cane schematic in mm, fiber in µm.
@@ -1333,32 +1329,12 @@ class ScalingTab(QWidget):
             )
             self.ncapSpinBox.setValue(int(state.n_cap))
             self.nestedSpinBox.setValue(int(state.nb_nested))
-            sc = _MM_SCALE
-            self.odcEdit.setText(f"{state.cane.OD_c / sc:.10g}")
-            self.dcorecEdit.setText(f"{state.cane.D_core_c / sc:.10g}")
-            for i, (d, t) in enumerate(
-                zip(state.cane.d_c, state.cane.t_c, strict=True)
-            ):
-                self.dcEdits[i].setText(f"{d / sc:.10g}")
-                self.tcEdits[i].setText(f"{t / sc:.10g}")
-            self.odjEdit.setText(f"{state.jacket.OD_j / sc:.10g}")
-            self.idjEdit.setText(f"{state.jacket.ID_j / sc:.10g}")
+            self._write_cane_edits(state.cane)
+            self._write_jacket_edits(state.jacket)
             if state.fiber is not None:
-                scf = _UM_SCALE
-                self.dfEdit.setText(f"{state.fiber.D_f / scf:.10g}")
-                self.dcorefEdit.setText(
-                    f"{state.fiber.D_core_f / scf:.10g}"
-                )
-                for i, (d, t) in enumerate(
-                    zip(state.fiber.d_f, state.fiber.t_f, strict=True)
-                ):
-                    self.dfEdits[i].setText(f"{d / scf:.10g}")
-                    self.tfEdits[i].setText(f"{t / scf:.10g}")
+                self._write_fiber_edits(state.fiber)
             if state.factors is not None:
-                self.sjEdit.setText(f"{state.factors.S_j:.2f}")
-                self.sieEdit.setText(f"{state.factors.S_ie:.10g}")
-                for i, s in enumerate(state.factors.S_ce):
-                    self.sceEdits[i].setText(f"{s:.10g}")
+                self._write_factor_edits(state.factors)
         self._refresh_titles()
         self._apply_gating(int(state.nb_nested))
         self._recompute()
@@ -1368,7 +1344,6 @@ class ScalingTab(QWidget):
         """GUI-only values that must survive a config round-trip."""
         return {
             "mode": self.modeCombo.currentText(),
-            "submode": self.subModeCombo.currentText(),
             "coupling": self.couplingCombo.currentText(),
             "ncap": self.ncapSpinBox.value(),
             "nested": self.nestedSpinBox.value(),
@@ -1385,7 +1360,6 @@ class ScalingTab(QWidget):
             "dcoref": self.dcorefEdit.text(),
             "df_": [e.text() for e in self.dfEdits],
             "tf_": [e.text() for e in self.tfEdits],
-            "tsleeve": self.tSleeveEdit.text(),
             "s_stack": self.stackParamEdit.text(),
             "sie_st": self.sieStEdit.text(),
             "scest": [e.text() for e in self.scestEdits],
@@ -1394,59 +1368,29 @@ class ScalingTab(QWidget):
 
     @staticmethod
     def _migrate_legacy_state(state: dict) -> dict:
-        """Fold legacy keys into the fixed per-section unit scheme.
-
-        * ``"preset"``: dropped with the removed preset combo.
-        * ``"unit"``: the removed global mm/µm toggle — a legacy ``µm``
-          state had cane / jacket / sleeve lengths in µm (scale by 1e-3
-          into mm); a legacy ``mm`` state had fiber lengths in mm (scale
-          by 1e3 into µm).
-        """
+        """Fold legacy keys into the fixed per-section unit scheme."""
         state.pop("preset", None)
+        state.pop("submode", None)
+        state.pop("tsleeve", None)
         unit = state.pop("unit", None)
-
-        def _scale(key: str, factor: float) -> None:
-            text = state.get(key)
-            if not isinstance(text, str):
-                return
-            try:
-                value = float(text)
-            except ValueError:
-                return
-            if math.isfinite(value):
-                state[key] = f"{value * factor:.10g}"
-
-        def _scale_list(key: str, factor: float) -> None:
-            values = state.get(key)
-            if not isinstance(values, list):
-                return
-            scaled: list = []
-            for text in values:
-                if isinstance(text, str):
-                    try:
-                        value = float(text)
-                    except ValueError:
-                        scaled.append(text)
-                        continue
-                    scaled.append(
-                        f"{value * factor:.10g}"
-                        if math.isfinite(value)
-                        else text
-                    )
-                else:
-                    scaled.append(text)
-            state[key] = scaled
-
         if unit == "µm":
-            for key in ("odc", "dcorec", "odj", "idj", "tsleeve"):
-                _scale(key, 1e-3)
+            for key in ("odc", "dcorec", "odj", "idj"):
+                if key in state:
+                    state[key] = _scale_numeric_str(state[key], 1e-3)
             for key in ("dc", "tc"):
-                _scale_list(key, 1e-3)
+                if isinstance(state.get(key), list):
+                    state[key] = [
+                        _scale_numeric_str(v, 1e-3) for v in state[key]
+                    ]
         elif unit == "mm":
             for key in ("df", "dcoref"):
-                _scale(key, 1e3)
+                if key in state:
+                    state[key] = _scale_numeric_str(state[key], 1e3)
             for key in ("df_", "tf_"):
-                _scale_list(key, 1e3)
+                if isinstance(state.get(key), list):
+                    state[key] = [
+                        _scale_numeric_str(v, 1e3) for v in state[key]
+                    ]
         return state
 
     def apply_state(self, state: dict) -> None:
@@ -1463,9 +1407,6 @@ class ScalingTab(QWidget):
                 self.modeCombo.setCurrentText(
                     state.get("mode", MODE_FORWARD)
                 )
-                # Back-calculation is always FIXED_JACKET now; ignore
-                # any legacy stored sub-mode and keep the combo pinned.
-                self.subModeCombo.setCurrentText(SUBMODE_FIXED_JACKET)
                 self.couplingCombo.setCurrentText(
                     state.get("coupling", _COUPLING_ITEMS[0][0])
                 )
@@ -1491,7 +1432,6 @@ class ScalingTab(QWidget):
                     ("sie", self.sieEdit),
                     ("df", self.dfEdit),
                     ("dcoref", self.dcorefEdit),
-                    ("tsleeve", self.tSleeveEdit),
                     ("sie_st", self.sieStEdit),
                 ):
                     text = state.get(key)

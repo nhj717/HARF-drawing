@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -25,29 +24,24 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.theme import (
-    RED,
-    SURFACE_LOWEST,
     TEXT_MUTED,
     make_kpi_card,
     mono_font_family,
 )
-from app.widgets.cross_section_canvas import CrossSectionCanvas
-from app.widgets.plot_canvas import (
-    AXIAL_VIEWS,
-    SCHEMATIC_VIEW,
-    TEMPERATURE_VIEW,
-    PlotCanvas,
+from app.widgets.axial_view_panel import (
+    AxialViewPanel,
+    WorkerUiMixin,
+    export_results_dialog,
+    make_error_banner,
 )
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import RatioBadge, make_double_edit, read_double
 from app.workers import OptimizationWorker
-from src.io_utils import export_results_table
 from src.models import (
     DEFAULT_OPTIM_DCF1_UM,
     DEFAULT_OPTIM_DCORE_UM,
@@ -67,7 +61,9 @@ from src.models import (
     TargetError,
     compute_derived_targets,
     m_per_s_to_m_per_min,
+    m_to_um,
     mbar_to_pa,
+    pa_to_mbar,
     r_contact_radius,
     um_to_m,
 )
@@ -75,7 +71,7 @@ from src.models import (
 __all__ = ["OptimizationTab"]
 
 
-class OptimizationTab(QWidget):
+class OptimizationTab(WorkerUiMixin, QWidget):
     """Optimization tab: targets, windows, preview, views, apply, export."""
 
     run_requested = Signal()
@@ -210,13 +206,7 @@ class OptimizationTab(QWidget):
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.status_label = QLabel("Idle.")
-        self.warn_banner = QLabel("")
-        self.warn_banner.setWordWrap(True)
-        self.warn_banner.setStyleSheet(
-            f"background: {SURFACE_LOWEST}; border: 1px solid {RED}; "
-            f"padding: 6px; color: {RED};"
-        )
-        self.warn_banner.hide()
+        self.warn_banner = make_error_banner()
 
         self.solved_box = QGroupBox("Solved parameters")
         self.solvedTmaxLabel = QLabel("Tmax = --")
@@ -273,29 +263,17 @@ class OptimizationTab(QWidget):
         left_layout.addStretch(1)
 
         # -- right column: 12 views (UIAxes_2 + zmSlider_2) --------------------
-        self.viewCombo = QComboBox()
-        self.viewCombo.addItems(AXIAL_VIEWS)
-        self.viewCombo.setCurrentText(TEMPERATURE_VIEW)
-        self.viewCombo.currentTextChanged.connect(self._on_view_changed)
-        self.plotCanvas = PlotCanvas()
-        self.crossSection = CrossSectionCanvas()
+        self.viewPanel = AxialViewPanel()
+        self.viewCombo = self.viewPanel.viewCombo
+        self.plotCanvas = self.viewPanel.plotCanvas
+        self.crossSection = self.viewPanel.crossSection
         self.zmSlider_2 = self.crossSection.zmSlider
-        self.view_stack = QStackedWidget()
-        self.view_stack.addWidget(self.plotCanvas)  # index 0
-        self.view_stack.addWidget(self.crossSection)  # index 1
-        view_row = QHBoxLayout()
-        view_row.addWidget(QLabel("View:"))
-        view_row.addWidget(self.viewCombo)
-        view_row.addStretch(1)
-
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.addLayout(view_row)
-        right_layout.addWidget(self.view_stack, stretch=1)
+        self.view_stack = self.viewPanel.view_stack
+        self.viewCombo.currentTextChanged.connect(self._on_view_changed)
 
         self.splitter = QSplitter(Qt.Horizontal)
         self.splitter.addWidget(wrap_scroll(left))
-        self.splitter.addWidget(right)
+        self.splitter.addWidget(self.viewPanel)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([520, 620])
@@ -343,7 +321,7 @@ class OptimizationTab(QWidget):
         self.kpiVf.set_data(
             f"{m_per_s_to_m_per_min(targets.wf):.4g}", "m/min"
         )
-        self.kpiDf.set_data(f"{2.0 * targets.Rf * 1e6:.4g}", "um")
+        self.kpiDf.set_data(f"{m_to_um(2.0 * targets.Rf):.4g}", "um")
         self.boreRatioBadge.set_ratio(2.0 * targets.rf, 2.0 * targets.Rf)
         self.capRatioBadge.set_ratio(2.0 * targets.rcf, 2.0 * targets.Rcf)
         self.contactBadge.set_ratio(
@@ -356,7 +334,7 @@ class OptimizationTab(QWidget):
                 dch = 2.0 * targets.ring_targets[index - 1][1]
                 badge.set_ratio(dcf, dch)
             else:
-                badge.set_ratio(float("nan"), 1.0)
+                badge.reset()
         self.preview_label.setText(self._format_targets(targets))
 
     def _invalidate_preview(self) -> None:
@@ -384,38 +362,22 @@ class OptimizationTab(QWidget):
 
     # -- views (UIAxes_2 + zmSlider_2) ------------------------------------------
     def _on_view_changed(self, view: str) -> None:
-        if view == SCHEMATIC_VIEW:
-            self.view_stack.setCurrentIndex(1)
-            self.crossSection.set_result(self._solution_result())
-            return
-        self.view_stack.setCurrentIndex(0)
-        result = self._solution_result()
-        if result is not None:
-            self.plotCanvas.draw_axial_view(result, view)
-        elif self._last_inputs is not None and view.startswith("Temperature"):
-            self.refresh_pre_run_profile(self._last_inputs)
-        else:
-            self.plotCanvas.clear("No data yet — run an optimization.")
+        self.viewPanel.show_view(
+            view,
+            self._solution_result(),
+            self._last_inputs,
+            "No data yet — run an optimization.",
+        )
 
     def _solution_result(self):
-        inner = self._result.result if self._result is not None else None
-        return inner
+        return self._result.result if self._result is not None else None
 
     def refresh_pre_run_profile(self, inputs: SimulationInputs) -> None:
         """Live pre-run furnace temperature profile (no result installed)."""
-        if self._result is not None or self.view_stack.currentIndex() == 1:
-            return
-        self._last_inputs = inputs
-        if self.viewCombo.currentText() != TEMPERATURE_VIEW:
-            # Un-run views keep their empty-state prompt.
-            return
-        self.plotCanvas.plot_initial_furnace_temperature(
-            inputs.L,
-            inputs.Lfour,
-            inputs.Tmax_C,
-            inputs.Text_C,
-            inputs.furnace_profile_expr,
-        )
+        if self.viewPanel.refresh_pre_run_profile(
+            inputs, has_result=self._result is not None
+        ):
+            self._last_inputs = inputs
 
     # -- run / cancel ------------------------------------------------------------
     def set_inputs_provider(self, provider) -> None:
@@ -423,35 +385,13 @@ class OptimizationTab(QWidget):
         self.update_preview()
 
     def attach_worker(self, worker: OptimizationWorker) -> None:
-        self._worker = worker
-        worker.progress.connect(self._on_progress)
-        worker.status_changed.connect(self.status_label.setText)
-        worker.result_ready.connect(self.set_solution)
-        worker.error_occurred.connect(self._on_worker_error)
-        worker.finished.connect(self._on_worker_finished)
-        self.runButton.setEnabled(False)
-        self.cancelButton.setEnabled(True)
-        self.progress_bar.setValue(0)
-        worker.start()
-
-    def _on_cancel(self) -> None:
-        if self._worker is not None:
-            self.status_label.setText("Cancelling...")
-            self._worker.cancel()
-
-    def _on_progress(self, message: str, frac: float) -> None:
-        self.status_label.setText(message)
-        self.progress_bar.setValue(int(max(0.0, min(1.0, frac)) * 100))
+        self._attach_worker_common(
+            worker, self.set_solution, self._on_worker_error
+        )
 
     def _on_worker_error(self, message: str) -> None:
         self.warn_banner.setText(message)
         self.warn_banner.show()
-
-    def _on_worker_finished(self) -> None:
-        self.runButton.setEnabled(True)
-        self.cancelButton.setEnabled(False)
-        self.progress_bar.setValue(100)
-        self._worker = None
 
     # -- results ---------------------------------------------------------------------
     @property
@@ -473,13 +413,13 @@ class OptimizationTab(QWidget):
             if show_params else "Tmax = --"
         )
         self.solvedPcoreLabel.setText(
-            f"Pcore = {result.Pcore / 100.0:.6g} mbar"
+            f"Pcore = {pa_to_mbar(result.Pcore):.6g} mbar"
             if show_params else "Pcore = --"
         )
         for i, label in enumerate(self.solvedPcapLabels):
             if show_params and i < len(result.Pcap):
                 label.setText(
-                    f"Pcap{i + 1} = {result.Pcap[i] / 100.0:.6g} mbar"
+                    f"Pcap{i + 1} = {pa_to_mbar(result.Pcap[i]):.6g} mbar"
                 )
             else:
                 label.setText(f"Pcap{i + 1} = --")
@@ -514,21 +454,15 @@ class OptimizationTab(QWidget):
             self.apply_requested.emit(self._result)
 
     def _export(self, fmt: str) -> None:
-        if self._result is None or self._result.result is None:
-            self.status_label.setText("Nothing to export yet.")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save optimized run", f"harf_optimized.{fmt}",
-            f"Results (*.{fmt})",
+        export_results_dialog(
+            self,
+            self._solution_result(),
+            f"harf_optimized.{fmt}",
+            "Save optimized run",
+            self.status_label,
+            fmt,
+            get_save_file_name=QFileDialog.getSaveFileName,
         )
-        if not path:
-            return
-        try:
-            export_results_table(self._result.result, path, fmt=fmt)
-        except (OSError, ValueError) as exc:
-            self.status_label.setText(f"Export failed: {exc}")
-            return
-        self.status_label.setText(f"Results saved to {path}")
 
     # -- data exchange ------------------------------------------------------------
     def set_nb_nested(self, nb_nested: int) -> None:
@@ -584,16 +518,16 @@ class OptimizationTab(QWidget):
         )
 
     def apply_inputs(self, inputs: SimulationInputs, opt: OptimizationInputs) -> None:
-        self.tfEdit.setText(f"{opt.tf * 1e6:.10g}")
-        self.Dcf1Edit.setText(f"{opt.Dcf1 * 1e6:.10g}")
-        self.DcoreEdit.setText(f"{opt.Dcore * 1e6:.10g}")
+        self.tfEdit.setText(f"{m_to_um(opt.tf):.10g}")
+        self.Dcf1Edit.setText(f"{m_to_um(opt.Dcf1):.10g}")
+        self.DcoreEdit.setText(f"{m_to_um(opt.Dcore):.10g}")
         self.tmaxMinEdit.setText(f"{opt.Tmax_min_C:.10g}")
         self.tmaxMaxEdit.setText(f"{opt.Tmax_max_C:.10g}")
-        self.pcoreMinEdit.setText(f"{opt.Pcore_min / 100.0:.10g}")
-        self.pcoreMaxEdit.setText(f"{opt.Pcore_max / 100.0:.10g}")
+        self.pcoreMinEdit.setText(f"{pa_to_mbar(opt.Pcore_min):.10g}")
+        self.pcoreMaxEdit.setText(f"{pa_to_mbar(opt.Pcore_max):.10g}")
         for i in range(MAX_NESTED_RINGS):
             lo = opt.Pcap_min[i] if i < len(opt.Pcap_min) else opt.Pcap_min[0]
             hi = opt.Pcap_max[i] if i < len(opt.Pcap_max) else opt.Pcap_max[0]
-            self.pcapMinEdits[i].setText(f"{lo / 100.0:.10g}")
-            self.pcapMaxEdits[i].setText(f"{hi / 100.0:.10g}")
+            self.pcapMinEdits[i].setText(f"{pa_to_mbar(lo):.10g}")
+            self.pcapMaxEdits[i].setText(f"{pa_to_mbar(hi):.10g}")
         self.set_nb_nested(len(inputs.rings))

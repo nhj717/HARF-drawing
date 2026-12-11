@@ -29,7 +29,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
     NavigationToolbar2QT,
@@ -58,6 +57,7 @@ from app.theme import (
     TEXT_MUTED,
     mono_font_family,
 )
+from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from app.widgets.no_wheel import forward_wheel_to_scroll_area
 from src.models import SimulationResult
 
@@ -128,7 +128,7 @@ def compute_capillary_centers(
     return rings
 
 
-class CrossSectionCanvas(QWidget):
+class CrossSectionCanvas(DeferredMplMixin, QWidget):
     """Slider-scrubbed fiber cross-section view (neon schematic)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -257,15 +257,7 @@ class CrossSectionCanvas(QWidget):
 
     def cleanup(self) -> None:
         """Disconnect Matplotlib callbacks and close the figure/canvas."""
-        if self._cleaned_up:
-            return
-        self._cleaned_up = True
-        for cid in self._mpl_cids:
-            self.canvas.mpl_disconnect(cid)
-        self._mpl_cids.clear()
-        self.figure.clear()
-        plt.close(self.figure)
-        self.canvas.close()
+        cleanup_mpl_canvas(self)
 
     def _apply_limits(
         self, x0: float, x1: float, y0: float, y1: float
@@ -312,21 +304,6 @@ class CrossSectionCanvas(QWidget):
             self._apply_limits(
                 *self._default_xlim, *self._default_ylim
             )
-
-    # -- visibility / deferred raster ------------------------------------
-    def showEvent(self, event) -> None:  # (Qt override)
-        """Rasterize pending content when the canvas becomes visible."""
-        super().showEvent(event)
-        if self._dirty_draw:
-            self._dirty_draw = False
-            self.canvas.draw_idle()
-
-    def _finish_render(self) -> None:
-        """Defer the raster draw while hidden (tab-switch lag guard)."""
-        if self.isVisible():
-            self.canvas.draw_idle()
-        else:
-            self._dirty_draw = True
 
     # -- public -----------------------------------------------------------
     def set_result(self, result: SimulationResult | None) -> None:
@@ -442,22 +419,28 @@ class CrossSectionCanvas(QWidget):
         ``FigureCanvasQT.wheelEvent``; Ctrl+Wheel and wheel while pan /
         box-zoom is active keep driving ``_on_scroll`` via Matplotlib.
         """
-        if obj is self.canvas and event.type() == QEvent.Type.Wheel:
-            if isinstance(event, QWheelEvent):
-                ctrl = bool(
-                    event.modifiers()
-                    & (
-                        Qt.KeyboardModifier.ControlModifier
-                        | Qt.KeyboardModifier.MetaModifier
-                    )
+        if (
+            obj is self.canvas
+            and event.type() == QEvent.Type.Wheel
+            and isinstance(event, QWheelEvent)
+        ):
+            ctrl = bool(
+                event.modifiers()
+                & (
+                    Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.MetaModifier
                 )
-                nav_active = (
-                    self.panBtn.isChecked() or self.zoomBtn.isChecked()
-                )
-                if not ctrl and not nav_active:
-                    if forward_wheel_to_scroll_area(self.canvas, event):
-                        event.accept()
-                        return True  # bypass FigureCanvasQT.wheelEvent
+            )
+            nav_active = (
+                self.panBtn.isChecked() or self.zoomBtn.isChecked()
+            )
+            if (
+                not ctrl
+                and not nav_active
+                and forward_wheel_to_scroll_area(self.canvas, event)
+            ):
+                event.accept()
+                return True  # bypass FigureCanvasQT.wheelEvent
         return super().eventFilter(obj, event)
 
     def _on_motion(self, event) -> None:

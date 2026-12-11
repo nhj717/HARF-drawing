@@ -40,10 +40,10 @@ auto-computed as ``ID_c - 2 * (d_1 + 2 * t_1)``.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass, replace
 
-import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
@@ -80,6 +80,7 @@ from app.theme import (
     mono_font_family,
     style_dark_figure,
 )
+from app.widgets._mpl_base import cleanup_mpl_canvas
 from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import make_double_edit, read_double
@@ -93,7 +94,6 @@ from src.sem_metrology import (
     estimate_cane_polygons,
     estimate_cross_section,
     fit_circle_3pt,
-    normalize_sem_image,
     polygon_equivalent_metrics,
 )
 
@@ -207,8 +207,6 @@ class SemInspectorDialog(QDialog):
             od_request = od_default
         self._od_default_mm = od_request
         self._estimate: CrossSectionEstimate | None = None
-        self._norm: np.ndarray | None = None
-        self._norm_y0 = 0
         self._overrides: dict[
             tuple[str, int, int], tuple[float, float, float]
         ] = {}
@@ -435,7 +433,7 @@ class SemInspectorDialog(QDialog):
         self.resetViewButton.clicked.connect(self._reset_view)
         self.redetectButton.clicked.connect(self._detect)
         self.autoSelectButton.clicked.connect(self._auto_select)
-        self.knownOdApplyButton.clicked.connect(self._apply_known_od)
+        self.knownOdApplyButton.clicked.connect(lambda: self._apply_known_od())
         self.finishPolyButton.clicked.connect(self._finish_polygon)
         self.deletePolyButton.clicked.connect(self._delete_polygon)
         self.clearRingButton.clicked.connect(self._clear_ring)
@@ -453,15 +451,7 @@ class SemInspectorDialog(QDialog):
 
     def cleanup(self) -> None:
         """Disconnect Matplotlib callbacks and close the figure/canvas."""
-        if self._cleaned_up:
-            return
-        self._cleaned_up = True
-        for cid in self._mpl_cids:
-            self.canvas.mpl_disconnect(cid)
-        self._mpl_cids.clear()
-        self.figure.clear()
-        plt.close(self.figure)
-        self.canvas.close()
+        cleanup_mpl_canvas(self)
 
     def done(self, result: int) -> None:  # (Qt override)
         self.cleanup()
@@ -494,22 +484,6 @@ class SemInspectorDialog(QDialog):
         except ValueError as exc:
             self._set_status(f"Detection failed: {exc}")
             return
-        banner = est.banner_crop_rows
-        if banner is not None and banner[0] == 0:
-            content = self._image[banner[1] :]
-            self._norm_y0 = int(banner[1])
-        elif banner is not None:
-            content = self._image[: banner[0]]
-            self._norm_y0 = 0
-        else:
-            content = self._image
-            self._norm_y0 = 0
-        self._norm = normalize_sem_image(
-            content,
-            polarity,
-            self.plowSpin.value(),
-            self.phighSpin.value(),
-        )
         self.set_analysis(est, self._calibration)
 
     def _auto_select(self) -> None:
@@ -552,17 +526,9 @@ class SemInspectorDialog(QDialog):
         self._set_status("Analysis installed.")
 
     # -- calibration -----------------------------------------------------------
-    def _apply_known_od(self) -> None:
+    def _apply_known_od(self, *, record_undo: bool = True) -> None:
         """Derive the pixel size from the known physical cane OD."""
-        od_px: float | None = None
-        circle = next(
-            (c for c in self._effective_circles() if c.kind == "od"),
-            None,
-        )
-        if circle is not None:
-            od_px = 2.0 * circle.r
-        elif self._estimate is not None:
-            od_px = self._estimate.od_px
+        od_px = self._effective_diameter_px("od")
         if od_px is None or not math.isfinite(od_px) or od_px <= 0.0:
             self._set_status(
                 "Known OD_c needs a detected outer diameter first."
@@ -573,7 +539,8 @@ class SemInspectorDialog(QDialog):
         except ValueError as exc:
             self._set_status(f"Known OD_c error: {exc}")
             return
-        self._push_undo()
+        if record_undo:
+            self._push_undo()
         self._pixel_size_m = cal.pixel_size_m
         self._calibration = cal
         self._update_info()
@@ -584,7 +551,17 @@ class SemInspectorDialog(QDialog):
         od_mm = read_double(self.knownOdEdit)
         if not math.isfinite(od_mm) or od_mm <= 0.0:
             return
-        self._apply_known_od()
+        self._apply_known_od(record_undo=False)
+
+    def _deactivate_nav_toolbar(self) -> None:
+        """Turn off Matplotlib's pan/zoom toggle when leaving pan mode."""
+        toolbar_mode = self.navToolbar.mode
+        if not toolbar_mode:
+            return
+        if toolbar_mode.startswith("pan"):
+            self.navToolbar.pan()
+        elif toolbar_mode.startswith("zoom"):
+            self.navToolbar.zoom()
 
     # -- canvas interaction --------------------------------------------------
     def _on_tool(self, tool_id: int) -> None:
@@ -609,11 +586,8 @@ class SemInspectorDialog(QDialog):
         self._selected_vertex = None
         if self._mode == "pan":
             self.navToolbar.pan()
-        elif self.navToolbar.mode:
-            if self.navToolbar.mode.startswith("pan"):
-                self.navToolbar.pan()
-            elif self.navToolbar.mode.startswith("zoom"):
-                self.navToolbar.zoom()
+        else:
+            self._deactivate_nav_toolbar()
         self._set_status(_MODE_HINTS.get(self._mode, ""))
 
     def keyPressEvent(self, event) -> None:
@@ -648,15 +622,15 @@ class SemInspectorDialog(QDialog):
             self._finish_polygon()
             event.accept()
             return
-        if self._mode == "drag" and key in (
-            Qt.Key.Key_Delete,
-            Qt.Key.Key_Backspace,
-        ):
-            if self._remove_vertex(
+        if (
+            self._mode == "drag"
+            and key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
+            and self._remove_vertex(
                 self._selected_poly, self._selected_vertex
-            ):
-                event.accept()
-                return
+            )
+        ):
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     # -- undo ------------------------------------------------------------------
@@ -706,15 +680,16 @@ class SemInspectorDialog(QDialog):
         self._mode = snap["mode"]
         self._draw_boundary = snap["draw_boundary"]
         tool_ids = {"pan": 0, "circle": 1, "drag": 2, "polygon": 3}
-        btn = self._tool_group.button(tool_ids.get(self._mode, 0))
+        tool_id = (
+            4
+            if (self._mode == "polygon" and self._draw_boundary == "cap_outer")
+            else tool_ids.get(self._mode, 0)
+        )
+        btn = self._tool_group.button(tool_id)
         if btn is not None:
             btn.setChecked(True)
-        if self._mode != "pan" and self.navToolbar.mode:
-            toolbar_mode = self.navToolbar.mode
-            if toolbar_mode.startswith("pan"):
-                self.navToolbar.pan()
-            elif toolbar_mode.startswith("zoom"):
-                self.navToolbar.zoom()
+        if self._mode != "pan":
+            self._deactivate_nav_toolbar()
         self._update_info()
         self._render()
 
@@ -880,14 +855,12 @@ class SemInspectorDialog(QDialog):
     # -- screen-pixel hit testing ---------------------------------------------
     def _px_per_data(self) -> float:
         """Screen pixels per data unit along x (robust fallback 1)."""
-        try:
+        with contextlib.suppress(ValueError, RuntimeError, AttributeError):
             p0 = self._ax.transData.transform((0.0, 0.0))
             p1 = self._ax.transData.transform((1.0, 0.0))
             scale = abs(float(p1[0]) - float(p0[0]))
             if math.isfinite(scale) and scale > 1e-9:
                 return scale
-        except Exception:  # pragma: no cover - transform pre-layout
-            pass
         return 1.0
 
     def _grab_data(self, screen_px: float) -> float:
@@ -1326,11 +1299,8 @@ class SemInspectorDialog(QDialog):
         if est is None:
             lines.append("analysis : none yet")
         else:
-            circles = self._effective_circles()
-            od_c = next((k for k in circles if k.kind == "od"), None)
-            ze = next((k for k in circles if k.kind == "zeta"), None)
-            od_px = 2.0 * od_c.r if od_c is not None else est.od_px
-            ze_px = 2.0 * ze.r if ze is not None else est.zeta_px
+            od_px = self._effective_diameter_px("od")
+            ze_px = self._effective_diameter_px("zeta")
             lines.append(f"OD       : {length(od_px)}")
             lines.append(f"zeta     : {length(ze_px)}")
             lines.append(
@@ -1397,24 +1367,42 @@ class SemInspectorDialog(QDialog):
             return float(est.ring_wall_px[ring - 1])
         return None
 
+    def _effective_diameter_px(self, kind: str) -> float | None:
+        """Pixel diameter for ``"od"`` or ``"zeta"`` (override then est)."""
+        circle = next(
+            (k for k in self._effective_circles() if k.kind == kind), None
+        )
+        if circle is not None:
+            return 2.0 * circle.r
+        est = self._estimate
+        if est is None:
+            return None
+        return est.od_px if kind == "od" else est.zeta_px
+
+    def _ring_effective_metrics(
+        self, ring: int
+    ) -> tuple[float | None, float | None]:
+        """Effective bore & wall [px] for ``ring`` (polygon-first)."""
+        d_px, t_px = self._ring_polygon_metrics(ring)
+        if d_px is None:
+            d_px = self._ring_bore_px(ring)
+        if t_px is None:
+            t_px = self._ring_wall_px(ring)
+        return d_px, t_px
+
     def _export_values(self) -> dict:
         """Every exported value in SI metres (empty before analysis)."""
         est = self._estimate
         if est is None or not self._pixel_size_m:
             return {}
         pxm = self._pixel_size_m
-        circles = self._effective_circles()
-        od_c = next((k for k in circles if k.kind == "od"), None)
-        ze = next((k for k in circles if k.kind == "zeta"), None)
-        od = (2.0 * od_c.r if od_c is not None else est.od_px) * pxm
-        id_c = (2.0 * ze.r if ze is not None else est.zeta_px) * pxm
+        od_px = self._effective_diameter_px("od")
+        ze_px = self._effective_diameter_px("zeta")
+        od = od_px * pxm if od_px is not None else None
+        id_c = ze_px * pxm if ze_px is not None else None
         # D_core_c = ID_c - 2 * (d_1 + 2 * t_1) from the cap1
         # effective bore + wall (polygon-first, circular fallback).
-        d1_px, t1_px = self._ring_polygon_metrics(1)
-        if d1_px is None:
-            d1_px = self._ring_bore_px(1)
-        if t1_px is None:
-            t1_px = self._ring_wall_px(1)
+        d1_px, t1_px = self._ring_effective_metrics(1)
         d_core = None
         core_invalid = False
         if id_c is not None and d1_px is not None and t1_px is not None:
@@ -1437,11 +1425,7 @@ class SemInspectorDialog(QDialog):
         for i in range(self._nested):
             # Polygon-first per ring, circular fallback when the ring
             # has no complete inner+outer polygon pair.
-            d_px, t_px = self._ring_polygon_metrics(i + 1)
-            if d_px is None:
-                d_px = self._ring_bore_px(i + 1)
-            if t_px is None:
-                t_px = self._ring_wall_px(i + 1)
+            d_px, t_px = self._ring_effective_metrics(i + 1)
             if d_px is not None and t_px is not None:
                 ring_bore.append(float(d_px) * pxm)
                 ring_wall.append(float(t_px) * pxm)

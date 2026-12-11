@@ -27,6 +27,9 @@ from src.models import (
     RingSpec,
     SimulationInputs,
     SimulationResult,
+    kelvin_to_celsius,
+    m_per_s_to_m_per_min,
+    newtons_to_grams,
 )
 
 __all__ = [
@@ -92,12 +95,14 @@ def _metadata(result: SimulationResult) -> dict[str, Any]:
 def _columns(result: SimulationResult) -> dict[str, np.ndarray]:
     cols: dict[str, np.ndarray] = {
         "z_m": np.asarray(result.z, dtype=float),
-        "V_m_min": np.asarray(result.w, dtype=float) * 60.0,
+        "V_m_min": m_per_s_to_m_per_min(np.asarray(result.w, dtype=float)),
         "D_um": np.asarray(result.R, dtype=float) * 2e6,
         "d_um": np.asarray(result.r, dtype=float) * 2e6,
-        "T_C": np.asarray(result.T, dtype=float) - 273.15,
-        "T_furnace_C": np.asarray(result.Ta, dtype=float) - 273.15,
-        "tension_g": np.asarray(result.tau, dtype=float) / 9.81 * 1e3,
+        "T_C": kelvin_to_celsius(np.asarray(result.T, dtype=float)),
+        "T_furnace_C": kelvin_to_celsius(np.asarray(result.Ta, dtype=float)),
+        "tension_g": newtons_to_grams(
+            np.asarray(result.tau, dtype=float), g=result.inputs.g
+        ),
     }
     if result.Rc:
         cols["Dcore_um"] = np.asarray(result.D_core, dtype=float) * 1e6
@@ -112,7 +117,7 @@ def _columns(result: SimulationResult) -> dict[str, np.ndarray]:
             dc = 2.0 * np.asarray(rc, dtype=float)
             cols[f"Dc{i}_um"] = Dc * 1e6
             cols[f"dc{i}_um"] = dc * 1e6
-            cols[f"t{i}_um"] = (Dc - dc) * 1e6
+            cols[f"t{i}_um"] = 0.5 * (Dc - dc) * 1e6
             cols[f"dc{i}_over_Dc{i}"] = dc / np.where(
                 Dc > 0.0, Dc, 1.0
             )

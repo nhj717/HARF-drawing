@@ -6,6 +6,7 @@ validated default jacket trajectory (cross-checked against an
 independent DOP853 prototype of ``RK_perso.m``).
 """
 
+import itertools
 import math
 from dataclasses import replace
 
@@ -91,7 +92,7 @@ def test_default_ring_geometry_uses_radii():
         # the wall ratio dc0/Dc0 = 0.82 is preserved on every ring
         assert ring.rc0 / ring.Rc0 == pytest.approx(0.82, rel=1e-12)
     # the default preform is strictly nested
-    for outer, inner in zip(rings, rings[1:], strict=False):
+    for outer, inner in itertools.pairwise(rings):
         assert inner.Rc0 < outer.rc0
 
 

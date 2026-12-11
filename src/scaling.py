@@ -35,11 +35,11 @@ from src.models import (
 
 __all__ = [
     "CO_FED_VACUUM",
-    "CouplingMode",
-    "InverseSubMode",
     "LEGACY_EXCEL",
     "CaneGeometry",
+    "CouplingMode",
     "FiberGeometry",
+    "InverseSubMode",
     "JacketGeometry",
     "PulledScalingState",
     "ScalingError",
@@ -56,8 +56,8 @@ __all__ = [
     "get_scaling_presets",
     "inverse_jacket_od",
     "scaling_to_solver_inputs",
-    "solver_inputs_to_scaling",
     "solve_inverse_cane",
+    "solver_inputs_to_scaling",
     "stack_to_cane",
 ]
 
@@ -87,6 +87,54 @@ def _safe_sqrt(x: float) -> float:
 
 def _close(a: float, b: float, rtol: float = 1e-9) -> bool:
     return math.isclose(a, b, rel_tol=rtol, abs_tol=1e-15)
+
+
+def _outer_diameters(
+    d: Sequence[float], t: Sequence[float]
+) -> tuple[float, ...]:
+    """Ring outer diameters ``d_i + 2 t_i``."""
+    return tuple(di + 2.0 * ti for di, ti in zip(d, t, strict=True))
+
+
+def _validate_positive_factors(
+    s_ie: float,
+    s_ce: Sequence[float],
+    ie_name: str = "S_ie",
+    ce_name: str = "S_ce",
+) -> None:
+    _require(s_ie > 0.0, f"{ie_name} must be positive (got {s_ie}).")
+    for i, s in enumerate(s_ce):
+        _require(s > 0.0, f"{ce_name}[{i + 1}] must be positive (got {s}).")
+
+
+def _scale_rings_area_conserving(
+    d_in: Sequence[float],
+    delta_in: Sequence[float],
+    s_ce: Sequence[float],
+    scale: float,
+    *,
+    invert_sce: bool,
+    err_prefix: str,
+) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
+    """Area-conserving ring scaling across cane/fiber/stack transitions."""
+    ks = [1.0 / s if invert_sce else float(s) for s in s_ce]
+    d_out = tuple(
+        scale * d * k for d, k in zip(d_in, ks, strict=True)
+    )
+    radicands = tuple(
+        D**2 - d**2 + (k * d) ** 2
+        for D, d, k in zip(delta_in, d_in, ks, strict=True)
+    )
+    for i, rad in enumerate(radicands):
+        _require(
+            rad > 0.0,
+            f"{err_prefix} ring {i + 1} radicand is negative ({rad:.6g}).",
+        )
+    delta_out = tuple(scale * math.sqrt(rad) for rad in radicands)
+    t_out = tuple(
+        (D - d) / 2.0 for D, d in zip(delta_out, d_out, strict=True)
+    )
+    return d_out, delta_out, t_out
 
 
 class CouplingMode(enum.Enum):
@@ -125,9 +173,7 @@ class CaneGeometry:
     @property
     def Delta_c(self) -> tuple[float, ...]:
         """Ring outer diameters ``d_c,i + 2 t_c,i``."""
-        return tuple(
-            d + 2.0 * t for d, t in zip(self.d_c, self.t_c, strict=True)
-        )
+        return _outer_diameters(self.d_c, self.t_c)
 
     @property
     def zeta_c(self) -> float:
@@ -154,9 +200,7 @@ class FiberGeometry:
 
     @property
     def Delta_f(self) -> tuple[float, ...]:
-        return tuple(
-            d + 2.0 * t for d, t in zip(self.d_f, self.t_f, strict=True)
-        )
+        return _outer_diameters(self.d_f, self.t_f)
 
     @property
     def zeta_f(self) -> float:
@@ -187,9 +231,7 @@ class StackGeometry:
 
     @property
     def Delta_st(self) -> tuple[float, ...]:
-        return tuple(
-            d + 2.0 * t for d, t in zip(self.d_st, self.t_st, strict=True)
-        )
+        return _outer_diameters(self.d_st, self.t_st)
 
     @property
     def zeta_st(self) -> float:
@@ -245,7 +287,6 @@ def _build_stage(
         for i in range(len(d))
     )
     theta = math.pi / max(int(n_cap), 1)
-    delta = theta * 0.0  # placeholder replaced below (sin needed)
     delta = math.sin(theta) * (D_core + Delta[0]) - Delta[0] if d else math.nan
     gamma_pct = 100.0 * _safe_div(
         Delta[0] ** 2 - d[0] ** 2, OD_ref**2 - zeta**2
@@ -277,13 +318,17 @@ _FLAG_MESSAGES: tuple[tuple[str, str], ...] = (
     ),
     (
         "cane_wall_positive",
-        "Cane wall is negative: OD_c must exceed the structure "
-        "envelope zeta_E.",
+        (
+            "Cane wall is negative: OD_c must exceed the structure "
+            "envelope zeta_E."
+        ),
     ),
     (
         "cane_fits_jacket",
-        "Cane OD_c exceeds jacket bore ID_j (cane cannot fit inside "
-        "jacket tube).",
+        (
+            "Cane OD_c exceeds jacket bore ID_j (cane cannot fit inside "
+            "jacket tube)."
+        ),
     ),
     (
         "factors_positive",
@@ -393,11 +438,7 @@ def compute_forward_scaling(
     )
     _require(cane.OD_c > 0.0, f"OD_c must be positive (got {cane.OD_c}).")
     _require(factors.S_j > 0.0, f"S_j must be positive (got {factors.S_j}).")
-    _require(
-        factors.S_ie > 0.0, f"S_ie must be positive (got {factors.S_ie})."
-    )
-    for i, s in enumerate(factors.S_ce):
-        _require(s > 0.0, f"S_ce[{i + 1}] must be positive (got {s}).")
+    _validate_positive_factors(factors.S_ie, factors.S_ce)
 
     if factors.coupling is CouplingMode.LEGACY_EXCEL:
         S_c = factors.S_j * cane.OD_c / jacket.ID_j
@@ -408,9 +449,7 @@ def compute_forward_scaling(
     # Stage E: the cane as built.
     d_E = tuple(float(x) for x in cane.d_c)
     t_E = tuple(float(x) for x in cane.t_c)
-    Delta_E = tuple(
-        d + 2.0 * t for d, t in zip(d_E, t_E, strict=True)
-    )
+    Delta_E = _outer_diameters(d_E, t_E)
     zeta_E = cane.D_core_c + 2.0 * Delta_E[0]
     stage_E = _build_stage(
         "E", cane.n_cap, zeta_E, cane.D_core_c, d_E, t_E, Delta_E,
@@ -472,9 +511,7 @@ def compute_forward_scaling(
     # Stage I: the (desired or achieved) final fiber.
     d_I = tuple(float(x) for x in fiber.d_f)
     t_I = tuple(float(x) for x in fiber.t_f)
-    Delta_I = tuple(
-        d + 2.0 * t for d, t in zip(d_I, t_I, strict=True)
-    )
+    Delta_I = _outer_diameters(d_I, t_I)
     zeta_I = fiber.D_core_f + 2.0 * Delta_I[0]
     stage_I = _build_stage(
         "I", cane.n_cap, zeta_I, fiber.D_core_f, d_I, t_I, Delta_I,
@@ -629,9 +666,7 @@ def solve_inverse_cane(
         f"ring-count mismatch: {nb} fiber bores, "
         f"{len(fiber.t_f)} thicknesses, {len(S_ce)} S_ce factors.",
     )
-    _require(S_ie > 0.0, f"S_ie must be positive (got {S_ie}).")
-    for i, s in enumerate(S_ce):
-        _require(s > 0.0, f"S_ce[{i + 1}] must be positive (got {s}).")
+    _validate_positive_factors(S_ie, S_ce)
     _require(jacket.ID_j > 0.0, "Jacket ID_j must be positive.")
     B = _inverse_B(fiber, S_ie)
     _require(
@@ -692,22 +727,13 @@ def solve_inverse_cane(
             S_c = float(S_j)
 
     # Cane recovery from the (achieved-by-construction) fiber target.
-    d_c = tuple(
-        S_c * df / s
-        for df, s in zip(fiber.d_f, S_ce, strict=True)
-    )
-    radicands = tuple(
-        Df**2 - df**2 + (df / s) ** 2
-        for Df, df, s in zip(fiber.Delta_f, fiber.d_f, S_ce, strict=True)
-    )
-    for i, rad in enumerate(radicands):
-        _require(
-            rad > 0.0,
-            f"Inverse ring {i + 1} radicand is negative ({rad:.6g}).",
-        )
-    Delta_c = tuple(S_c * math.sqrt(rad) for rad in radicands)
-    t_c = tuple(
-        (D - d) / 2.0 for D, d in zip(Delta_c, d_c, strict=True)
+    d_c, Delta_c, t_c = _scale_rings_area_conserving(
+        fiber.d_f,
+        fiber.Delta_f,
+        S_ce,
+        S_c,
+        invert_sce=True,
+        err_prefix="Inverse",
     )
     zeta_c = S_c * fiber.zeta_f / S_ie
     D_core_c = zeta_c - 2.0 * Delta_c[0]
@@ -771,9 +797,9 @@ def cane_to_stack(
         f"ring-count mismatch: {nb} cane rings, "
         f"{len(S_ce_st)} S_ce_st factors.",
     )
-    _require(S_ie_st > 0.0, f"S_ie_st must be positive (got {S_ie_st}).")
-    for i, s in enumerate(S_ce_st):
-        _require(s > 0.0, f"S_ce_st[{i + 1}] must be positive (got {s}).")
+    _validate_positive_factors(
+        S_ie_st, S_ce_st, ie_name="S_ie_st", ce_name="S_ce_st"
+    )
     zeta_c = cane.zeta_c
     _require(
         zeta_c > 0.0,
@@ -812,22 +838,13 @@ def cane_to_stack(
         )
         S_stack_val = float(S_stack)
 
-    d_st = tuple(
-        S_stack_val * dc / s
-        for dc, s in zip(cane.d_c, S_ce_st, strict=True)
-    )
-    ring_rad = tuple(
-        Dc**2 - dc**2 + (dc / s) ** 2
-        for Dc, dc, s in zip(cane.Delta_c, cane.d_c, S_ce_st, strict=True)
-    )
-    for i, rad in enumerate(ring_rad):
-        _require(
-            rad > 0.0,
-            f"Stack ring {i + 1} radicand is negative ({rad:.6g}).",
-        )
-    Delta_st = tuple(S_stack_val * math.sqrt(rad) for rad in ring_rad)
-    t_st = tuple(
-        (D - d) / 2.0 for D, d in zip(Delta_st, d_st, strict=True)
+    d_st, _delta_st, t_st = _scale_rings_area_conserving(
+        cane.d_c,
+        cane.Delta_c,
+        S_ce_st,
+        S_stack_val,
+        invert_sce=True,
+        err_prefix="Stack",
     )
     return StackGeometry(
         S_stack=S_stack_val,
@@ -846,12 +863,9 @@ def stack_to_cane(
     """Recover the cane geometry from a stage-1 stack."""
     S_stack = stack.S_stack
     _require(S_stack > 0.0, f"S_stack must be positive (got {S_stack}).")
-    _require(
-        stack.S_ie_st > 0.0,
-        f"S_ie_st must be positive (got {stack.S_ie_st}).",
+    _validate_positive_factors(
+        stack.S_ie_st, stack.S_ce_st, ie_name="S_ie_st", ce_name="S_ce_st"
     )
-    for i, s in enumerate(stack.S_ce_st):
-        _require(s > 0.0, f"S_ce_st[{i + 1}] must be positive (got {s}).")
     zeta_c = stack.S_ie_st * stack.ID_stack / S_stack
     if OD_c is not None:
         OD_c_val = float(OD_c)
@@ -865,24 +879,13 @@ def stack_to_cane(
             f"ID_stack^2 = {radicand:.6g} <= 0.",
         )
         OD_c_val = math.sqrt(radicand) / S_stack
-    d_c = tuple(
-        ds * s / S_stack
-        for ds, s in zip(stack.d_st, stack.S_ce_st, strict=True)
-    )
-    ring_rad = tuple(
-        Ds**2 - ds**2 + (s * ds) ** 2
-        for Ds, ds, s in zip(
-            stack.Delta_st, stack.d_st, stack.S_ce_st, strict=True
-        )
-    )
-    for i, rad in enumerate(ring_rad):
-        _require(
-            rad > 0.0,
-            f"Stack ring {i + 1} radicand is negative ({rad:.6g}).",
-        )
-    Delta_c = tuple(math.sqrt(rad) / S_stack for rad in ring_rad)
-    t_c = tuple(
-        (D - d) / 2.0 for D, d in zip(Delta_c, d_c, strict=True)
+    d_c, Delta_c, t_c = _scale_rings_area_conserving(
+        stack.d_st,
+        stack.Delta_st,
+        stack.S_ce_st,
+        1.0 / S_stack,
+        invert_sce=False,
+        err_prefix="Stack",
     )
     return CaneGeometry(
         OD_c=OD_c_val,
@@ -910,6 +913,31 @@ class SolverHandoff:
     Dcf1: float
     Dcore: float
     n_cap: int
+
+
+def _validate_nested_rings(
+    d: Sequence[float],
+    t: Sequence[float],
+    delta: Sequence[float],
+    label: str,
+) -> None:
+    d_sym = "d_c" if label == "Cane" else "d_f"
+    delta_sym = "Delta_c" if label == "Cane" else "Delta_f"
+    for i, (di, ti, Di) in enumerate(zip(d, t, delta, strict=True)):
+        _require(
+            math.isfinite(di) and math.isfinite(ti),
+            f"{label} ring {i + 1} dimensions must be finite.",
+        )
+        _require(
+            Di > di > 0.0,
+            f"{label} ring {i + 1} must satisfy {delta_sym} > {d_sym} > 0.",
+        )
+        if i:
+            _require(
+                Di < d[i - 1],
+                f"{label} ring {i + 1} does not nest inside the ring-{i} "
+                f"bore: {delta_sym},{i + 1}={Di} >= {d_sym},{i}={d[i - 1]}.",
+            )
 
 
 def scaling_to_solver_inputs(
@@ -960,22 +988,7 @@ def scaling_to_solver_inputs(
         math.isfinite(zeta_c) and zeta_c > 0.0,
         f"Cane structure envelope zeta_c must be positive (got {zeta_c}).",
     )
-    for i in range(nb):
-        _require(
-            math.isfinite(cane.d_c[i]) and math.isfinite(cane.t_c[i]),
-            f"Cane ring {i + 1} dimensions must be finite.",
-        )
-        _require(
-            cane.Delta_c[i] > cane.d_c[i] > 0.0,
-            f"Ring {i + 1} must satisfy Delta_c > d_c > 0.",
-        )
-        if i:
-            _require(
-                cane.Delta_c[i] < cane.d_c[i - 1],
-                f"Cane ring {i + 1} does not nest inside the ring-{i} "
-                f"bore: Delta_c,{i + 1}={cane.Delta_c[i]} >= "
-                f"d_c,{i}={cane.d_c[i - 1]}.",
-            )
+    _validate_nested_rings(cane.d_c, cane.t_c, cane.Delta_c, "Cane")
     if cane.n_cap >= 2:
         # Ring-1 capillaries sit between the core (D_core_c) and the
         # jacket bore (d0 = zeta_c); they must not crowd the core.
@@ -1008,21 +1021,7 @@ def scaling_to_solver_inputs(
         f"Solver jacket must satisfy D0 > d0 (got D0={D0}, d0={zeta_c}).",
     )
     # -- fiber --------------------------------------------------------------
-    for i in range(len(fiber.d_f)):
-        _require(
-            math.isfinite(fiber.d_f[i]) and math.isfinite(fiber.t_f[i]),
-            f"Fiber ring {i + 1} dimensions must be finite.",
-        )
-        _require(
-            fiber.Delta_f[i] > fiber.d_f[i] > 0.0,
-            f"Fiber ring {i + 1} must satisfy Delta_f > d_f > 0.",
-        )
-        if i:
-            _require(
-                fiber.Delta_f[i] < fiber.d_f[i - 1],
-                f"Fiber ring {i + 1} does not nest inside the ring-{i} "
-                f"bore.",
-            )
+    _validate_nested_rings(fiber.d_f, fiber.t_f, fiber.Delta_f, "Fiber")
     _require(
         math.isfinite(fiber.D_f) and fiber.D_f > 0.0,
         f"Fiber outer diameter must be positive (got {fiber.D_f}).",

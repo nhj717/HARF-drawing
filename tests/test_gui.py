@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from PySide6.QtCore import QLocale, Qt
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QDoubleValidator
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -42,6 +42,7 @@ from app.widgets.plot_canvas import (
     TEMPERATURE_VIEW,
     TENSION_VIEW,
 )
+from app.widgets.validators import make_double_edit
 from app.workers import OptimizationWorker, SimulationWorker
 from src.io_utils import read_results_table
 from src.models import (
@@ -1492,3 +1493,47 @@ def test_dialogs_package_exports_update_dialog() -> None:
     from app.dialogs.update_dialog import UpdateDialog as Direct
 
     assert ReExported is Direct
+
+
+def test_double_edit_validator_accepts_decimals_and_scientific_rejects_letters(
+    qapp, window: MainWindow
+) -> None:
+    """make_double_edit pins a C-locale scientific double validator."""
+    sigma_edit = window.parameter_tab.sigmaEdit
+    validator = sigma_edit.validator()
+    assert isinstance(validator, QDoubleValidator)
+    assert validator.notation() == QDoubleValidator.Notation.ScientificNotation
+    assert validator.locale().decimalPoint() == "."
+
+    sigma_edit.clear()
+    QTest.keyClicks(sigma_edit, "5.67e-08")
+    QTest.keyClicks(sigma_edit, "abc,")
+    assert sigma_edit.text() == "5.67e-08"
+
+    probe = make_double_edit(0.0, 0.0, 1e3)
+    try:
+        probe.clear()
+        QTest.keyClicks(probe, "3.5xyz,")
+        assert probe.text() == "3.5"
+    finally:
+        cleanup_widget(qapp, probe)
+
+    assert window.jacket_tab.viscosityEdit.validator() is None
+    assert window.capillaries_tab.viscEdits[0].validator() is None
+
+
+def test_material_comparison_plots_partial_nan_formula(
+    qapp, window: MainWindow
+) -> None:
+    """Partially NaN formula arrays mask non-finite points cleanly."""
+    j = window.jacket_tab
+    j.propertyCombo.setCurrentText("Viscosity")
+    j.viscosityEdit.setText("1.45 + 0 * sqrt(T - 1900)")
+    j.refresh_material_comparison(window.capillaries_tab.material_exprs())
+    qapp.processEvents()
+    lines = j.plotCanvas.ax.get_lines()
+    assert len(lines) == 2
+    ydata = np.asarray(lines[0].get_ydata(), dtype=float)
+    assert np.isnan(ydata).any()
+    assert np.isfinite(ydata).any()
+    np.testing.assert_allclose(ydata[np.isfinite(ydata)], 1.45, rtol=1e-12)

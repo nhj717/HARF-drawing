@@ -88,13 +88,13 @@ def _self_check() -> int:
     for module_name in ("src", "app", "app.main_window"):
         try:
             importlib.import_module(module_name)
-        except Exception as exc:  # report and keep checking, do not crash
+        except Exception as exc:  # noqa: BLE001 - report and keep checking
             failures.append(f"cannot import {module_name}: {exc}")
     try:
         from app.updater import get_app_version
 
         app_version = get_app_version()
-    except Exception as exc:  # report and keep checking, do not crash
+    except Exception as exc:  # noqa: BLE001 - report and keep checking
         failures.append(f"cannot determine app version: {exc}")
     else:
         if not app_version:

@@ -51,6 +51,7 @@ from app.theme import (
     mono_font_family,
 )
 from app.updater import (
+    GITHUB_URL,
     ReleaseAsset,
     ReleaseInfo,
     RuntimeEnv,
@@ -93,9 +94,7 @@ _POST_DOWNLOAD_HINTS = {
     ),
 }
 
-_FALLBACK_RELEASE_URL = (
-    "https://github.com/nhj717/HARF-drawing/releases/latest"
-)
+_FALLBACK_RELEASE_URL = f"{GITHUB_URL}/releases/latest"
 
 # Workers that outlived closeEvent's wait window: destroying a
 # running QThread aborts the process, so park them (unparented, still
@@ -382,7 +381,7 @@ class UpdateDialog(QDialog):
         self, fraction: float, done: int, total
     ) -> None:
         clipped = max(0.0, min(float(fraction), 1.0))
-        self.progress_bar.setValue(int(round(clipped * 1000.0)))
+        self.progress_bar.setValue(round(clipped * 1000.0))
 
     def _on_download_finished(self, dest: str, verified: bool) -> None:
         path = Path(dest)

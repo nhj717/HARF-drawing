@@ -17,18 +17,18 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLineEdit,
     QPushButton,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
+from app.updater import GITHUB_URL
 from app.widgets.plot_canvas import PlotCanvas
 from app.widgets.scroll import wrap_scroll
 from app.widgets.validators import (
-    attach_formula_validation,
     make_double_edit,
+    make_formula_edit,
     read_double,
 )
 from src.expressions import CompiledExpression, ExpressionError
@@ -38,12 +38,12 @@ from src.models import (
     DEFAULT_TMAX_C,
     SimulationInputs,
     grams_to_newtons,
+    m_per_s_to_mm_per_min,
     mm_per_min_to_m_per_s,
+    newtons_to_grams,
 )
 
 __all__ = ["ParameterTab"]
-
-_GITHUB_URL = "https://github.com/nhj717/HARF-drawing"
 
 
 class ParameterTab(QWidget):
@@ -90,13 +90,11 @@ class ParameterTab(QWidget):
         form.addRow("Drawing-zone length L [m]", self.lengthEdit)
 
         furnace_box = QGroupBox("Furnace")
-        # Plain QLineEdit: formula boxes must NOT carry a QDoubleValidator,
-        # which would swallow letters and operators like 'e', 'x', '(', '^'.
-        self.furnaceProfileEdit = QLineEdit()
-        self.furnaceProfileEdit.setToolTip(
-            "Furnace profile(z) in [0, 1], expression of z [m]"
+        self.furnaceProfileEdit = make_formula_edit(
+            DEFAULT_FURNACE_PROFILE,
+            variables=("z",),
+            tooltip="Furnace profile(z) in [0, 1], expression of z [m]",
         )
-        self.furnaceProfileEdit.setText(DEFAULT_FURNACE_PROFILE)
         fform = QFormLayout(furnace_box)
         fform.addRow("Furnace length Lfour [m]", self.LfourEdit)
         fform.addRow("Furnace profile(z) [0,1]", self.furnaceProfileEdit)
@@ -115,7 +113,7 @@ class ParameterTab(QWidget):
         self.githubButton = QPushButton("GitHub")
         self.githubButton.setObjectName("btn_accent")
         self.githubButton.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(_GITHUB_URL))
+            lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL))
         )
         link_row = QHBoxLayout()
         link_row.addWidget(self.githubButton)
@@ -149,11 +147,9 @@ class ParameterTab(QWidget):
         for edit in (
             self.drawTensionEdit, self.feedSpeedEdit, self.lengthEdit,
             self.textEdit, self.dT0Edit, self.LfourEdit, self.sigmaEdit,
-            self.nHeatEdit, self.gEdit,
+            self.nHeatEdit, self.gEdit, self.furnaceProfileEdit,
         ):
             edit.textChanged.connect(self.inputs_changed)
-        attach_formula_validation(self.furnaceProfileEdit, ("z",))
-        self.furnaceProfileEdit.textChanged.connect(self.inputs_changed)
 
         self.refresh_furnace_profile()
 
@@ -208,9 +204,12 @@ class ParameterTab(QWidget):
         }
 
     def apply_inputs(self, inputs: SimulationInputs) -> None:
-        g_per_n = 1000.0 / 9.81
-        self.drawTensionEdit.setText(f"{inputs.tension * g_per_n:.10g}")
-        self.feedSpeedEdit.setText(f"{inputs.w0 * 60.0 * 1e3:.10g}")
+        self.drawTensionEdit.setText(
+            f"{newtons_to_grams(inputs.tension, g=inputs.g):.10g}"
+        )
+        self.feedSpeedEdit.setText(
+            f"{m_per_s_to_mm_per_min(inputs.w0):.10g}"
+        )
         self.lengthEdit.setText(f"{inputs.L:.10g}")
         self.LfourEdit.setText(f"{inputs.Lfour:.10g}")
         self.furnaceProfileEdit.setText(inputs.furnace_profile_expr)

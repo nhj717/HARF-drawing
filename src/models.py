@@ -48,17 +48,31 @@ __all__ = [
     "default_optimization_inputs",
     "default_simulation_inputs",
     "grams_to_newtons",
+    "kelvin_to_celsius",
     "m_per_s_to_m_per_min",
+    "m_per_s_to_mm_per_min",
+    "m_to_mm",
+    "m_to_um",
     "mbar_to_pa",
     "mm_per_min_to_m_per_s",
     "mm_to_m",
+    "newtons_to_grams",
+    "pa_to_mbar",
     "r_contact_radius",
     "um_to_m",
 ]
 
 # --------------------------------------------------------------------------
-# Unit converters (GUI units -> SI)
+# Unit converters (GUI <-> SI)
 # --------------------------------------------------------------------------
+
+
+def _scale_value(
+    x: float | np.ndarray, factor: float
+) -> float | np.ndarray:
+    if isinstance(x, np.ndarray):
+        return np.asarray(x, dtype=float) * factor
+    return float(x) * factor
 
 
 def mm_to_m(x: float) -> float:
@@ -86,6 +100,28 @@ def mm_per_min_to_m_per_s(x: float) -> float:
     return float(x) * 1e-3 / 60.0
 
 
+def m_to_mm(x: float | np.ndarray) -> float | np.ndarray:
+    """Metres to millimetres."""
+    return _scale_value(x, 1e3)
+
+
+def m_to_um(x: float | np.ndarray) -> float | np.ndarray:
+    """Metres to micrometres."""
+    return _scale_value(x, 1e6)
+
+
+def pa_to_mbar(x: float | np.ndarray) -> float | np.ndarray:
+    """Pascals to millibars."""
+    return _scale_value(x, 1e-2)
+
+
+def newtons_to_grams(
+    x: float | np.ndarray, g: float = 9.81
+) -> float | np.ndarray:
+    """Newtons to grams-force."""
+    return _scale_value(x, 1e3 / float(g))
+
+
 def m_per_s_to_m_per_min(v_m_s: float | np.ndarray) -> float | np.ndarray:
     """Metres per second to metres per minute (MATLAB ``V = w * 60``).
 
@@ -94,14 +130,24 @@ def m_per_s_to_m_per_min(v_m_s: float | np.ndarray) -> float | np.ndarray:
     and plots all display ``w * 60`` in ``m/min`` (the feed speed
     ``w0`` alone keeps its GUI ``mm/min`` convention).
     """
-    if isinstance(v_m_s, np.ndarray):
-        return np.asarray(v_m_s, dtype=float) * 60.0
-    return float(v_m_s) * 60.0
+    return _scale_value(v_m_s, 60.0)
+
+
+def m_per_s_to_mm_per_min(x: float | np.ndarray) -> float | np.ndarray:
+    """Metres per second to millimetres per minute."""
+    return _scale_value(x, 60.0 * 1e3)
 
 
 def celsius_to_kelvin(x: float) -> float:
     """Degrees Celsius to kelvin (exact 273.15 offset, MATLAB-bug fixed)."""
     return float(x) + 273.15
+
+
+def kelvin_to_celsius(x: float | np.ndarray) -> float | np.ndarray:
+    """Kelvin to degrees Celsius."""
+    if isinstance(x, np.ndarray):
+        return np.asarray(x, dtype=float) - 273.15
+    return float(x) - 273.15
 
 
 def r_contact_radius(r: float | np.ndarray, n: int) -> float | np.ndarray:
@@ -653,12 +699,15 @@ class SimulationResult:
         contact = np.asarray(self.R_contact, dtype=float)
         if contact.size != rc1.size or contact.size == 0:
             return None
-        if not np.all(np.isfinite(contact)) or not np.all(contact > 0.0):
+        good = (
+            np.isfinite(rc1)
+            & np.isfinite(contact)
+            & (rc1 > 0.0)
+            & (contact > 0.0)
+        )
+        if not good.any():
             return None
-        ratio = rc1 / contact
-        if not np.isfinite(ratio).any():
-            return None
-        return float(np.nanmax(ratio))
+        return float(np.max(rc1[good] / contact[good]))
 
     @property
     def D_core(self) -> np.ndarray:

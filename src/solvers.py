@@ -25,7 +25,7 @@ import numpy as np
 from scipy.optimize import brentq, least_squares
 
 from src.expressions import ExpressionError
-from src.materials import MaterialSet, validate_materials
+from src.materials import MaterialSet
 from src.models import (
     DerivedTargets,
     FailureDiagnostics,
@@ -62,8 +62,6 @@ __all__ = [
     "solve_capillary_delta_p",
     "solve_initial_tension",
 ]
-
-_EPS = float(np.finfo(float).eps)
 
 #: A draw whose final speed is within this relative margin of ``w0``
 #: never thinned the preform (frozen, ultra-viscous material).
@@ -456,7 +454,7 @@ def run_direct_simulation(
         )
     try:
         materials = MaterialSet.build(inputs)
-        validate_materials(inputs)
+        materials.validate(inputs)
     except ExpressionError as exc:
         return _empty_result(
             inputs,
@@ -596,17 +594,7 @@ def _degenerate_jacket_run(
     inputs: SimulationInputs,
 ) -> JacketRun:
     """A zero-length jacket run used when nothing could be integrated."""
-    from src.physics import DenseTrajectory
-
-    class _Const:
-        def __init__(self, y0):
-            self._y0 = np.asarray(y0, dtype=float)
-
-        def sol(self, z):
-            z_arr = np.atleast_1d(np.asarray(z, dtype=float))
-            return np.repeat(
-                self._y0[:, None], z_arr.size, axis=1
-            )
+    from src.physics import DenseTrajectory, _ConstantSolution
 
     y0 = np.zeros(4)
     return JacketRun(
@@ -614,7 +602,7 @@ def _degenerate_jacket_run(
         status=SimulationStatus.DIVERGED,
         event_name=None,
         z_stop=0.0,
-        traj=DenseTrajectory([(0.0, _Const(y0))], n_state=4),
+        traj=DenseTrajectory([(0.0, _ConstantSolution(y0))], n_state=4),
         y_end=y0,
         nfev=0,
         used_radau=False,
@@ -675,7 +663,7 @@ def run_optimization(
         )
     try:
         materials = MaterialSet.build(inputs)
-        validate_materials(inputs)
+        materials.validate(inputs)
     except (ExpressionError, TypeError) as exc:
         return OptimizationResult(
             status=SimulationStatus.INPUT_ERROR,
@@ -711,6 +699,8 @@ def run_optimization(
                 cancel_event=cancel_event,
             )
             run = tension.run
+            if run is None:
+                return np.array([-10.0, -10.0])
             xi = 1.0 + (L - run.z_stop) / L
             if run.ok:
                 wL = float(run.y_end[1])

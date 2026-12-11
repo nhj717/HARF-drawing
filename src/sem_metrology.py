@@ -25,6 +25,7 @@ pure-struct decoder, falls back to Pillow, then to ``QImage``.
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import math
 import re
@@ -344,31 +345,37 @@ _ZEISS_VALUE = re.compile(
 )
 
 
-def _read_ifd(data: bytes) -> dict[int, object]:
-    """Decode IFD0 of a baseline TIFF into ``{tag: value}``."""
+def _read_ifd(
+    data: bytes,
+    *,
+    decode_ascii: bool = True,
+    max_count: int = 1 << 20,
+) -> tuple[str, dict[int, object]]:
+    """Decode IFD0 of a baseline TIFF into ``(endian, {tag: value})``."""
     if len(data) < 8:
-        return {}
+        return "", {}
     bo = data[:2]
     if bo == b"II":
         end = "<"
     elif bo == b"MM":
         end = ">"
     else:
-        return {}
+        return "", {}
     if struct.unpack_from(end + "H", data, 2)[0] != 42:
-        return {}
+        return "", {}
     ifd_off = struct.unpack_from(end + "I", data, 4)[0]
     if ifd_off + 2 > len(data):
-        return {}
+        return "", {}
     count = struct.unpack_from(end + "H", data, ifd_off)[0]
-    sizes = {2: 1, 3: 2, 4: 4, 5: 8}
+    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8}
+    allowed_types = (1, 2, 3, 4, 5) if not decode_ascii else (2, 3, 4, 5)
     tags: dict[int, object] = {}
     for i in range(count):
         entry = ifd_off + 2 + 12 * i
         if entry + 12 > len(data):
             break
         tag, typ, cnt = struct.unpack_from(end + "HHI", data, entry)
-        if typ not in sizes or cnt > 1 << 20:
+        if typ not in allowed_types or cnt > max_count:
             continue
         size = sizes[typ] * cnt
         if size <= 4:
@@ -378,8 +385,11 @@ def _read_ifd(data: bytes) -> dict[int, object]:
             raw = data[off : off + size]
         if len(raw) < size:
             continue
-        if typ == 2:
-            tags[tag] = raw.split(b"\x00")[0].decode("latin-1", "replace")
+        if typ in (1, 2):
+            if decode_ascii:
+                tags[tag] = raw.split(b"\x00")[0].decode("latin-1", "replace")
+            else:
+                tags[tag] = raw
         elif typ == 3:
             vals = struct.unpack(end + f"{cnt}H", raw[: 2 * cnt])
             tags[tag] = vals[0] if cnt == 1 else vals
@@ -393,7 +403,7 @@ def _read_ifd(data: bytes) -> dict[int, object]:
                 for a, b in zip(nums[0::2], nums[1::2], strict=False)
             ]
             tags[tag] = fracs[0] if cnt == 1 else tuple(fracs)
-    return tags
+    return end, tags
 
 
 def _parse_keyed_text(text: str, key: str) -> str | None:
@@ -420,7 +430,7 @@ def extract_tiff_pixel_size(source: bytes | str | Path) -> ScaleCalibration:
         data = bytes(source)
     else:
         data = Path(source).read_bytes()
-    tags = _read_ifd(data)
+    _end, tags = _read_ifd(data)
     if not tags:
         return ScaleCalibration(None, "none", "no TIFF IFD found")
     zeiss = tags.get(34118)
@@ -433,7 +443,6 @@ def extract_tiff_pixel_size(source: bytes | str | Path) -> ScaleCalibration:
             if m is None:
                 continue
             unit = (m.group(2) or "m").strip().lower()
-            unit = {"µm": "µm"}.get(unit, unit)
             px = float(m.group(1)) * _UNIT_TO_M.get(unit, 1.0)
             return ScaleCalibration(px, "zeiss", f"{key} = {val}")
     for tag in (34682, 34680):
@@ -504,49 +513,13 @@ def calibrate_from_known_od(
 
 def _decode_tiff_pixels(data: bytes) -> np.ndarray:
     """Greyscale [0, 1] float pixels of an uncompressed TIFF."""
-    bo = data[:2]
-    if bo == b"II":
-        end = "<"
-    elif bo == b"MM":
-        end = ">"
-    else:
+    if data[:2] not in (b"II", b"MM"):
         raise ValueError("not a TIFF")
-    if struct.unpack_from(end + "H", data, 2)[0] != 42:
+    end, raw_tags = _read_ifd(
+        data, decode_ascii=False, max_count=1 << 24
+    )
+    if not end:
         raise ValueError("not a baseline TIFF")
-    ifd_off = struct.unpack_from(end + "I", data, 4)[0]
-    count = struct.unpack_from(end + "H", data, ifd_off)[0]
-    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8}
-    raw_tags: dict[int, object] = {}
-    for i in range(count):
-        entry = ifd_off + 2 + 12 * i
-        if entry + 12 > len(data):
-            break
-        tag, typ, cnt = struct.unpack_from(end + "HHI", data, entry)
-        if typ not in sizes or cnt > 1 << 24:
-            continue
-        size = sizes[typ] * cnt
-        if size <= 4:
-            raw = data[entry + 8 : entry + 8 + size]
-        else:
-            off = struct.unpack_from(end + "I", data, entry + 8)[0]
-            raw = data[off : off + size]
-        if len(raw) < size:
-            continue
-        if typ in (1, 2):
-            raw_tags[tag] = raw
-        elif typ == 3:
-            vals = struct.unpack(end + f"{cnt}H", raw[: 2 * cnt])
-            raw_tags[tag] = vals[0] if cnt == 1 else vals
-        elif typ == 4:
-            vals = struct.unpack(end + f"{cnt}I", raw[: 4 * cnt])
-            raw_tags[tag] = vals[0] if cnt == 1 else vals
-        else:
-            nums = struct.unpack(end + f"{2 * cnt}I", raw[: 8 * cnt])
-            fracs = [
-                a / b if b else 0.0
-                for a, b in zip(nums[0::2], nums[1::2], strict=False)
-            ]
-            raw_tags[tag] = fracs[0] if cnt == 1 else tuple(fracs)
     width = raw_tags.get(256)
     height = raw_tags.get(257)
     bps = raw_tags.get(258, 8)
@@ -566,9 +539,6 @@ def _decode_tiff_pixels(data: bytes) -> np.ndarray:
         raise ValueError("unsupported TIFF variant")
     offs = offsets if isinstance(offsets, tuple) else (offsets,)
     cnts = counts if isinstance(counts, tuple) else (counts,)
-    rows = raw_tags.get(278, height)
-    if not isinstance(rows, int) or rows <= 0:
-        rows = height
     buf = bytearray()
     for off, cnt in zip(offs, cnts, strict=False):
         buf.extend(data[off : off + cnt])
@@ -589,40 +559,29 @@ def _decode_tiff_pixels(data: bytes) -> np.ndarray:
     return np.ascontiguousarray(img)
 
 
-def load_microscope_image(path: str | Path) -> np.ndarray:
-    """Greyscale image as float array in [0, 1] (rows, cols)."""
-    p = Path(path)
-    data = p.read_bytes()
-    if data[:2] in (b"II", b"MM") and len(data) >= 8:
-        try:
-            return _decode_tiff_pixels(data)
-        except Exception:  # noqa: BLE001 - fall through to Pillow
-            pass
-    try:
-        from PIL import Image  # type: ignore[import-not-found]
-
-        with Image.open(p) as im:
-            if im.mode in ("I;16", "I;16L", "I;16B", "I;16;N", "I"):
-                arr = np.asarray(im, dtype=np.float64)
-                peak = float(arr.max()) if arr.size else 0.0
-                return arr / (65535.0 if peak > 255.5 else 255.0)
-            arr = np.asarray(im.convert("L"), dtype=np.float64)
-            return arr / 255.0
-    except ImportError:
-        pass
-    except Exception:  # noqa: BLE001 - fall through to QImage
-        pass
+def _qimage_to_array(path: Path, *, rgb: bool) -> np.ndarray:
+    """Decode an image via ``QImage`` into float [0, 1] array."""
     from PySide6.QtGui import QImage
 
-    img = QImage(str(p))
+    img = QImage(str(path))
     if img.isNull():
-        raise ValueError(f"cannot decode image: {p}")
-    bpl = img.bytesPerLine()
-    if img.format() == QImage.Format.Format_Grayscale16:
-        raw = bytes(img.constBits())[: img.height() * bpl]
-        arr = np.frombuffer(raw, dtype=np.uint8).reshape(
-            img.height(), bpl
+        raise ValueError(f"cannot decode image: {path}")
+    if rgb:
+        img8 = img.convertToFormat(QImage.Format.Format_RGB888)
+        bpl = img8.bytesPerLine()
+        raw = bytes(img8.constBits())[: img8.height() * bpl]
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(img8.height(), bpl)
+        out = (
+            arr[:, : 3 * img8.width()]
+            .reshape(img8.height(), img8.width(), 3)
+            .astype(np.float64)
+            / 255.0
         )
+        return np.ascontiguousarray(out)
+    if img.format() == QImage.Format.Format_Grayscale16:
+        bpl = img.bytesPerLine()
+        raw = bytes(img.constBits())[: img.height() * bpl]
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(img.height(), bpl)
         out = (
             arr.view(np.uint16)[:, : img.width()].astype(np.float64)
             / 65535.0
@@ -636,36 +595,52 @@ def load_microscope_image(path: str | Path) -> np.ndarray:
     return np.ascontiguousarray(out)
 
 
+def load_microscope_image(path: str | Path) -> np.ndarray:
+    """Greyscale image as float array in [0, 1] (rows, cols)."""
+    p = Path(path)
+    data = p.read_bytes()
+    if data[:2] in (b"II", b"MM") and len(data) >= 8:
+        with contextlib.suppress(Exception):
+            return _decode_tiff_pixels(data)
+    with contextlib.suppress(Exception):
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(p) as im:
+            if im.mode in ("I;16", "I;16L", "I;16B", "I;16;N", "I"):
+                arr = np.asarray(im, dtype=np.float64)
+                peak = float(arr.max()) if arr.size else 0.0
+                return arr / (65535.0 if peak > 255.5 else 255.0)
+            arr = np.asarray(im.convert("L"), dtype=np.float64)
+            return arr / 255.0
+    return _qimage_to_array(p, rgb=False)
+
+
 def load_microscope_rgb(path: str | Path) -> np.ndarray:
     """RGB image as ``(H, W, 3)`` float array in [0, 1]."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"no such image file: {p}")
-    try:
+    with contextlib.suppress(Exception):
         from PIL import Image  # type: ignore[import-not-found]
 
         with Image.open(p) as im:
             return np.asarray(im.convert("RGB"), dtype=np.float64) / 255.0
-    except ImportError:
-        pass
-    except Exception:  # noqa: BLE001 - fall through to QImage
-        pass
-    from PySide6.QtGui import QImage
+    return _qimage_to_array(p, rgb=True)
 
-    img = QImage(str(p))
-    if img.isNull():
-        raise ValueError(f"cannot decode image: {p}")
-    img8 = img.convertToFormat(QImage.Format.Format_RGB888)
-    bpl = img8.bytesPerLine()
-    raw = bytes(img8.constBits())[: img8.height() * bpl]
-    arr = np.frombuffer(raw, dtype=np.uint8).reshape(img8.height(), bpl)
-    out = (
-        arr[:, : 3 * img8.width()]
-        .reshape(img8.height(), img8.width(), 3)
-        .astype(np.float64)
-        / 255.0
-    )
-    return np.ascontiguousarray(out)
+
+def _normalize_rgb_array(
+    image: np.ndarray, *, allow_gray: bool = False
+) -> np.ndarray:
+    """Coerce an array to ``(H, W, 3)`` float RGB in [0, 1]."""
+    im = np.asarray(image, dtype=float)
+    if allow_gray and im.ndim == 2:
+        im = np.stack([im] * 3, axis=-1)
+    if im.ndim != 3 or im.shape[2] < 3:
+        raise ValueError("expected an (H, W, 3) RGB image")
+    im = im[:, :, :3]
+    if im.size and float(im.max()) > 1.5:
+        im = im / 255.0
+    return im
 
 
 def clean_annotation_overlays(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -678,12 +653,7 @@ def clean_annotation_overlays(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     blobs of >= 400 px (dilated 3 px) plus any strongly chromatic
     pixel (channel max-min difference > 0.12).
     """
-    im = np.asarray(rgb, dtype=float)
-    if im.ndim != 3 or im.shape[2] < 3:
-        raise ValueError("clean_annotation_overlays expects (H, W, 3) RGB")
-    im = im[:, :, :3]
-    if float(im.max()) > 1.5:
-        im = im / 255.0
+    im = _normalize_rgb_array(rgb)
     gray = im.mean(axis=2)
     chroma = im.max(axis=2) - im.min(axis=2)
     wb = gray > 0.9
@@ -865,7 +835,7 @@ def _wall_tangent(
     gx_img = gaussian_filter(img, 1.5, order=(0, 1))
     gy_img = gaussian_filter(img, 1.5, order=(1, 0))
     h, w = img.shape
-    ix, iy = int(round(x_peak)), int(round(y_peak))
+    ix, iy = round(x_peak), round(y_peak)
     x0, x1 = max(ix - 2, 0), min(ix + 3, w)
     y0, y1 = max(iy - 2, 0), min(iy + 3, h)
     gx = gx_img[y0:y1, x0:x1]
@@ -911,7 +881,7 @@ def measure_wall_profile_subpixel(
     if norm < 1e-12:
         raise ValueError("zero direction vector")
     d = d / norm
-    n_s = max(4, int(round(float(length) / ds)) + 1)
+    n_s = max(4, round(float(length) / ds) + 1)
     s = np.arange(n_s) * ds
     # 1) Centerline: locate the wall peak with zero lateral smearing.
     cx = start_xy[0] + s * d[0]
@@ -972,7 +942,7 @@ def _edge_points_along(
     weaker than ``min_slope`` are dropped.
     """
     dirs = np.asarray(dirs, dtype=float)
-    n_s = max(4, int(round((s_hi - s_lo) / ds)) + 1)
+    n_s = max(4, round((s_hi - s_lo) / ds) + 1)
     s = s_lo + np.arange(n_s) * ds
     offs = np.linspace(-half_width, half_width, 5)
     perp = np.stack((-dirs[:, 1], dirs[:, 0]), axis=1)
@@ -1234,7 +1204,7 @@ def _radial_edge_scan(
     """
     s_lo = 0.08 * r_zeta
     s_hi = 0.99 * r_zeta
-    n_s = max(4, int(round((s_hi - s_lo) / ds)) + 1)
+    n_s = max(4, round((s_hi - s_lo) / ds) + 1)
     s = s_lo + np.arange(n_s) * ds
     dirv = (math.cos(azimuth), math.sin(azimuth))
     perp = (-dirv[1], dirv[0])
@@ -1362,7 +1332,7 @@ def _refine_tube(
         return None
     bxc, byc, brc = fit_circle_robust(bore_pts)
     oxc, oyc, orc = fit_circle_robust(outer_pts)
-    if not (1.0 < brc < orc and orc < 4.0 * brc):
+    if not (1.0 < brc < orc < 4.0 * brc):
         return None
     xc = 0.5 * (bxc + oxc)
     yc = 0.5 * (byc + oyc)
@@ -1732,7 +1702,7 @@ def _cane_wall_clusters(
         pts = np.column_stack([xs, ys]).astype(float)
         try:
             fx, fy, fr = fit_circle_robust(pts)
-        except Exception:  # noqa: BLE001 - unfittable component
+        except (ValueError, np.linalg.LinAlgError):
             continue
         rho = math.hypot(fx - cx, fy - cy)
         if not (0.25 * r_id < fr < 0.62 * r_id):
@@ -1864,14 +1834,7 @@ def estimate_cane_polygons(
     ``polygons`` and ``capillary_pairs``.
     """
     if isinstance(image, np.ndarray):
-        rgb = np.asarray(image, dtype=float)
-        if rgb.ndim == 2:
-            rgb = np.stack([rgb] * 3, axis=-1)
-        if rgb.ndim != 3 or rgb.shape[2] < 3:
-            raise ValueError("estimate_cane_polygons expects an RGB image")
-        rgb = rgb[:, :, :3]
-        if float(rgb.max()) > 1.5:
-            rgb = rgb / 255.0
+        rgb = _normalize_rgb_array(image, allow_gray=True)
     else:
         rgb = load_microscope_rgb(image)
     gray, overlay = clean_annotation_overlays(rgb)

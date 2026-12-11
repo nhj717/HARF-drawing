@@ -40,6 +40,8 @@ from typing import Any
 from src.io_utils import default_user_config_path
 
 __all__ = [
+    "GITHUB_REPO",
+    "GITHUB_URL",
     "ChecksumMismatchError",
     "DownloadCancelled",
     "ReleaseAsset",
@@ -65,6 +67,8 @@ __all__ = [
     "verify_file_sha256",
 ]
 
+GITHUB_REPO = "nhj717/HARF-drawing"
+GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 _GITHUB_API_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
 _CHECKSUMS_ASSET_NAME = "SHA256SUMS.txt"
 _CHUNK_SIZE = 64 * 1024
@@ -317,7 +321,7 @@ def _parse_release_payload(payload: Any) -> ReleaseInfo:
 
 
 def fetch_latest_release(
-    repo: str = "nhj717/HARF-drawing",
+    repo: str = GITHUB_REPO,
     current_version: str | None = None,
     timeout: float = 15.0,
 ) -> UpdateCheckResult:

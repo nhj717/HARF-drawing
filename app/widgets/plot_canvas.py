@@ -15,7 +15,6 @@ handled cleanly (including empty INPUT_ERROR results).
 
 from __future__ import annotations
 
-import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
@@ -33,6 +32,7 @@ from app.theme import (
     mono_font_family,
     style_dark_figure,
 )
+from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from src.expressions import CompiledExpression, ExpressionError
 from src.models import SimulationResult
 
@@ -74,7 +74,7 @@ _MULTI_CURVE_PROPS = ("Viscosity", "Surface tension")
 _T_MIN_K, _T_MAX_K = 250.0, 2500.0
 
 
-class PlotCanvas(QWidget):
+class PlotCanvas(DeferredMplMixin, QWidget):
     """Matplotlib figure + navigation toolbar + ``(x, y)`` cursor label."""
 
     def __init__(self, parent: QWidget | None = None, dpi: int = 100) -> None:
@@ -117,30 +117,7 @@ class PlotCanvas(QWidget):
 
     def cleanup(self) -> None:
         """Disconnect Matplotlib callbacks and close the figure/canvas."""
-        if self._cleaned_up:
-            return
-        self._cleaned_up = True
-        for cid in self._mpl_cids:
-            self.canvas.mpl_disconnect(cid)
-        self._mpl_cids.clear()
-        self.figure.clear()
-        plt.close(self.figure)
-        self.canvas.close()
-
-    # -- visibility / deferred raster --------------------------------------
-    def showEvent(self, event) -> None:  # (Qt override)
-        """Rasterize pending content when the canvas becomes visible."""
-        super().showEvent(event)
-        if self._dirty_draw:
-            self._dirty_draw = False
-            self.canvas.draw_idle()
-
-    def _finish_render(self) -> None:
-        """Defer the raster draw while hidden (tab-switch lag guard)."""
-        if self.isVisible():
-            self.canvas.draw_idle()
-        else:
-            self._dirty_draw = True
+        cleanup_mpl_canvas(self)
 
     def _commit_render(self, key: tuple) -> None:
         """Mark the rendered state and schedule the (deferred) draw."""
@@ -207,16 +184,18 @@ class PlotCanvas(QWidget):
         log_y: bool = False,
         title: str = "",
         styles: list[dict] | None = None,
-    ) -> None:
+        *,
+        finalize: bool = True,
+    ) -> bool:
         """Plot ``curves = [(y, label), ...]`` against ``x``."""
         key = self._curves_key(x, curves, xlabel, ylabel, log_y, title)
-        if self._last_plot_key == key:
+        if finalize and self._last_plot_key == key:
             self._finish_render()
-            return
+            return True
         self.ax.clear()
         if x is None or len(x) == 0:
             self.clear("No data available for this view.")
-            return
+            return False
         plotted = 0
         for k, (y, label) in enumerate(curves):
             if y is None or len(y) != len(x):
@@ -226,7 +205,7 @@ class PlotCanvas(QWidget):
             plotted += 1
         if plotted == 0:
             self.clear("No data available for this view.")
-            return
+            return False
         self.ax.set_xlabel(xlabel)
         self.ax.set_ylabel(ylabel)
         if title:
@@ -235,21 +214,10 @@ class PlotCanvas(QWidget):
             self.ax.set_yscale("log")
         if len(curves) > 1:
             self.ax.legend(fontsize=8)
-        self._apply_theme()
-        self._commit_render(key)
-
-    def plot_property(
-        self,
-        t_grid: np.ndarray,
-        curves: list[tuple[np.ndarray, str]],
-        ylabel: str,
-        log_y: bool = False,
-        title: str = "",
-    ) -> None:
-        """Material property vs temperature curves (log-y for viscosity)."""
-        self.plot_curves(
-            t_grid, curves, "T (K)", ylabel, log_y=log_y, title=title
-        )
+        if finalize:
+            self._apply_theme()
+            self._commit_render(key)
+        return True
 
     # -- material comparisons (MATLAB UIAxes_4 / UIAxes_5) -----------------
     def plot_material_comparison(
@@ -300,7 +268,7 @@ class PlotCanvas(QWidget):
             good = np.isfinite(values)
             if not good.any():
                 continue
-            curves.append((values[good], label))
+            curves.append((np.where(good, values, np.nan), label))
             styles.append(style)
         if not curves:
             self.clear(f"Formula for {prop_name!r} yields no finite values.")
@@ -313,6 +281,7 @@ class PlotCanvas(QWidget):
             log_y=log_y,
             title=prop_name,
             styles=styles,
+            finalize=False,
         )
         self.ax.set_xticks(np.arange(_T_MIN_K, _T_MAX_K + 1.0, 250.0))
         self.ax.set_xlim(_T_MIN_K, _T_MAX_K)
@@ -393,6 +362,7 @@ class PlotCanvas(QWidget):
             "T (°C)",
             title="Furnace temperature profile",
             styles=[dict(CURVE_JACKET)],
+            finalize=False,
         )
         self.ax.axvline(
             max(Lfour, 0.0), color=CURVE_CAPS[0]["color"], linestyle=":",
@@ -434,31 +404,33 @@ class PlotCanvas(QWidget):
             self.plot_curves(
                 z_mm, [(result.w * 60.0, "w(z)")],
                 "z (mm)", "w (m/min)", title=view,
-                styles=[dict(CURVE_JACKET)],
+                styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("Jacket diameter"):
             self.plot_curves(
                 z_mm, [(2.0 * result.R * 1e3, "D(z)")], "z (mm)", "D (mm)",
-                title=view, styles=[dict(CURVE_JACKET)],
+                title=view, styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("Jacket bore"):
             self.plot_curves(
                 z_mm, [(2.0 * result.r * 1e3, "d(z)")], "z (mm)", "d (mm)",
-                title=view, styles=[dict(CURVE_JACKET)],
+                title=view, styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("Capillary 1 outer"):
             rc = _has("Rc")
             self.plot_curves(
                 z_mm,
                 [(2.0 * rc * 1e6, "Dc1(z)")] if rc is not None else [],
-                "z (mm)", "Dc1 (um)", title=view, styles=[dict(CURVE_CAPS[0])],
+                "z (mm)", "Dc1 (um)", title=view,
+                styles=[dict(CURVE_CAPS[0])], finalize=False,
             )
         elif view.startswith("Capillary 1 bore"):
             rc = _has("rc")
             self.plot_curves(
                 z_mm,
                 [(2.0 * rc * 1e6, "dc1(z)")] if rc is not None else [],
-                "z (mm)", "dc1 (um)", title=view, styles=[dict(CURVE_CAPS[0])],
+                "z (mm)", "dc1 (um)", title=view,
+                styles=[dict(CURVE_CAPS[0])], finalize=False,
             )
         elif view.startswith("Capillary wall"):
             rc_o, rc_i = _has("Rc"), _has("rc")
@@ -474,12 +446,13 @@ class PlotCanvas(QWidget):
                     styles.append(dict(CURVE_CAPS[i % 3]))
             self.plot_curves(
                 z_mm, curves, "z (mm)", "wall t (um)", title=view,
-                styles=styles,
+                styles=styles, finalize=False,
             )
         elif view.startswith("Core diameter"):
             self.plot_curves(
                 z_mm, [(result.D_core * 1e6, "Dcore(z)")],
-                "z (mm)", "Dcore (um)", title=view, styles=[dict(CURVE_JACKET)],
+                "z (mm)", "Dcore (um)", title=view,
+                styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("dc / Dc"):
             rc_o, rc_i = _has("Rc"), _has("rc")
@@ -495,7 +468,7 @@ class PlotCanvas(QWidget):
                     styles.append(dict(CURVE_CAPS[i % 3]))
             self.plot_curves(
                 z_mm, curves, "z (mm)", "dc / Dc (dimensionless)",
-                title=view, styles=styles,
+                title=view, styles=styles, finalize=False,
             )
         elif view.startswith("Temperature"):
             self.plot_curves(
@@ -506,13 +479,14 @@ class PlotCanvas(QWidget):
                 ],
                 "z (mm)", "T (°C)", title=view,
                 styles=[dict(CURVE_JACKET), dict(CURVE_CAPS[0])],
+                finalize=False,
             )
         elif view.startswith("Draw tension"):
             self.plot_curves(
                 z_mm,
                 [(np.asarray(result.tau) / g * 1000.0, "tau(z)")],
                 "z (mm)", "Draw tension (g)", title=view,
-                styles=[dict(CURVE_JACKET)],
+                styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("Rc1 / Rcontact"):
             rc_o = _has("Rc")
@@ -522,7 +496,7 @@ class PlotCanvas(QWidget):
                 curves.append((rc_o / contact, "Rc1/Rcontact"))
             self.plot_curves(
                 z_mm, curves, "z (mm)", "Rc1 / Rcontact", title=view,
-                styles=[dict(CURVE_JACKET)],
+                styles=[dict(CURVE_JACKET)], finalize=False,
             )
         else:  # pragma: no cover - unknown view
             self.clear(f"Unknown view: {view}")

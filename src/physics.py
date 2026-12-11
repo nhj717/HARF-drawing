@@ -155,6 +155,59 @@ class DenseTrajectory:
 # --------------------------------------------------------------------------
 
 
+def _annulus_flux_rhs(
+    delta_p: float,
+    r_out_sq: float,
+    r_in_sq: float,
+    mu: float,
+    gamma: float,
+) -> float:
+    """Area-flux derivative ``d(R^2 w)/dz`` of one viscous annulus."""
+    r_out = math.sqrt(r_out_sq)
+    r_in = math.sqrt(r_in_sq)
+    r_out_sq = r_out * r_out
+    r_in_sq = r_in * r_in
+    return (
+        delta_p * r_in_sq * r_out_sq - gamma * r_in * r_out * (r_in + r_out)
+    ) / (mu * (r_out_sq - r_in_sq))
+
+
+def _jacket_derivatives(
+    model: JacketModel,
+    z: float,
+    tau: float,
+    w: float,
+    R2: float,
+    r2: float,
+    T: float,
+) -> tuple[float, float, float, float]:
+    """Shared jacket ODE RHS ``(dtaudz, dwdz, duJdz, dTdz)``."""
+    R = math.sqrt(R2)
+    r = math.sqrt(r2)
+    R2 = R * R
+    r2 = r * r
+    mu = model.m.viscosity(T)
+    gam = model.m.gamma(T)
+    rho = model.m.rho(T)
+    cp = model.m.cp(T)
+    area = R2 - r2
+    dwdz = tau / (3.0 * math.pi * mu * area)
+    duJdz = _annulus_flux_rhs(model.Pcore, R2, r2, mu, gam)
+    dtaudz = (
+        rho * math.pi * area * (w * dwdz - model.g)
+        - gam * math.pi * (duJdz - R2 * dwdz) / (2.0 * R * w)
+        - gam * math.pi * (duJdz - r2 * dwdz) / (2.0 * r * w)
+    )
+    Ta = model.ambient(z)
+    dTdz = (
+        R * model.N_heat * (Ta - T)
+        + R
+        * model.sigma
+        * (model.m.alpha(Ta) * Ta**4 - model.m.alpha(T) * T**4)
+    ) * 2.0 / (area * rho * cp * w)
+    return (dtaudz, dwdz, duJdz, dTdz)
+
+
 class JacketModel:
     """Reduced 4-state jacket ODE model ``y = [tau, w, u_J, T]``.
 
@@ -212,40 +265,12 @@ class JacketModel:
         """Guarded RHS of the reduced jacket ODE (never raises)."""
         try:
             tau = float(y[0])
-            w = float(y[1])
+            w = max(float(y[1]), self._w_floor)
             uJ = float(y[2])
             T = float(y[3])
-            w = max(w, self._w_floor)
-            R2 = uJ / w
-            r2 = (uJ - self.dJ0) / w
-            R2 = max(R2, self._R2_floor)
-            r2 = max(r2, self._r2_floor)
-            R = math.sqrt(R2)
-            r = math.sqrt(r2)
-            R2 = R * R
-            r2 = r * r
-            mu = self.m.viscosity(T)
-            gam = self.m.gamma(T)
-            rho = self.m.rho(T)
-            cp = self.m.cp(T)
-            area = R2 - r2
-            dwdz = tau / (3.0 * math.pi * mu * area)
-            duJdz = (
-                self.Pcore * r2 * R2 - gam * r * R * (r + R)
-            ) / (mu * area)
-            dtaudz = (
-                rho * math.pi * area * (w * dwdz - self.g)
-                - gam * math.pi * (duJdz - R2 * dwdz) / (2.0 * R * w)
-                - gam * math.pi * (duJdz - r2 * dwdz) / (2.0 * r * w)
-            )
-            Ta = self.ambient(z)
-            dTdz = (
-                R * self.N_heat * (Ta - T)
-                + R
-                * self.sigma
-                * (self.m.alpha(Ta) * Ta**4 - self.m.alpha(T) * T**4)
-            ) * 2.0 / (area * rho * cp * w)
-            return (dtaudz, dwdz, duJdz, dTdz)
+            R2 = max(uJ / w, self._R2_floor)
+            r2 = max((uJ - self.dJ0) / w, self._r2_floor)
+            return _jacket_derivatives(self, z, tau, w, R2, r2, T)
         except (ArithmeticError, ValueError):
             return (_HUGE, _HUGE, _HUGE, _HUGE)
 
@@ -325,25 +350,14 @@ class CapillaryModel:
         """Guarded RHS of the 1-state capillary ODE (never raises)."""
         try:
             yj = self.traj.state(min(float(z), self.z_max))
-            w = float(yj[1])
+            w = max(float(yj[1]), self._w_floor)
             T = float(yj[3])
-            w = max(w, self._w_floor)
             uc = float(y[0])
-            Rc2 = uc / w
-            rc2 = (uc - self.dc0) / w
-            Rc2 = max(Rc2, self._Rc2_floor)
-            rc2 = max(rc2, self._rc2_floor)
-            Rc = math.sqrt(Rc2)
-            rc = math.sqrt(rc2)
-            Rc2 = Rc * Rc
-            rc2 = rc * rc
+            Rc2 = max(uc / w, self._Rc2_floor)
+            rc2 = max((uc - self.dc0) / w, self._rc2_floor)
             mu = self.mats.viscosity(T)
             gam = self.mats.gamma(T)
-            area = Rc2 - rc2
-            ducdz = (
-                self.dP * rc2 * Rc2 - gam * rc * Rc * (rc + Rc)
-            ) / (mu * area)
-            return (ducdz,)
+            return (_annulus_flux_rhs(self.dP, Rc2, rc2, mu, gam),)
         except (ArithmeticError, ValueError):
             return (_HUGE,)
 
@@ -477,6 +491,61 @@ class CapillaryRun:
     message: str = ""
 
 
+def _integrate_piecewise(
+    rhs,
+    events,
+    z_end: float,
+    l_four: float,
+    y0: np.ndarray,
+    rtol: float,
+    atol,
+    cancel_event,
+    event_statuses: Sequence[tuple[SimulationStatus, str]],
+):
+    """Integrate ``[0, z_end]`` split at ``l_four`` if inside ``(0, z_end)``."""
+    nfev = 0
+    used_radau = False
+    pieces: list[tuple[float, object]] = []
+    if 0.0 < l_four < z_end:
+        bounds = ((0.0, l_four), (l_four, z_end))
+    else:
+        bounds = ((0.0, z_end),)
+    y_curr = y0
+    last = None
+    ev = None
+    for t0, t1 in bounds:
+        sol, fallback = _integrate_segment(
+            rhs, events, t0, t1, y_curr, rtol, atol, cancel_event
+        )
+        nfev += int(sol.nfev)
+        used_radau |= fallback
+        pieces.append((float(sol.t[-1]), sol))
+        last = sol
+        ev = _triggered_event(sol)
+        if ev is not None or sol.status != 0:
+            break
+        y_curr = sol.y[:, -1]
+    assert last is not None
+    if ev is not None:
+        status, event_name = event_statuses[ev]
+    elif last.status == -1:
+        status, event_name = SimulationStatus.DIVERGED, None
+    else:
+        status, event_name = SimulationStatus.SUCCESS, None
+    ok = ev is None and last.status == 0
+    return (
+        ok,
+        status,
+        event_name,
+        float(last.t[-1]),
+        DenseTrajectory(pieces, n_state=y0.size),
+        np.asarray(last.y[:, -1], dtype=float),
+        nfev,
+        used_radau,
+        "" if last.status != -1 else last.message,
+    )
+
+
 def solve_jacket(
     model: JacketModel,
     tau0: float,
@@ -494,57 +563,29 @@ def solve_jacket(
     y0 = np.array(
         [tau0, model.w0, model.R0**2 * model.w0, model.T0], dtype=float
     )
-    rhs = _checked_rhs(model.rhs, cancel_event)
-    events = model.events()
-    nfev = 0
-    used_radau = False
-
-    sol, fallback = _integrate_segment(
-        rhs, events, 0.0, model.Lfour, y0, rtol, atol, cancel_event
-    )
-    nfev += sol.nfev
-    used_radau |= fallback
-    pieces = [(float(sol.t[-1]), sol)]
-    ev = _triggered_event(sol)
-    last = sol
-
-    if ev is None and sol.status == 0:
-        sol, fallback = _integrate_segment(
-            rhs,
-            events,
-            model.Lfour,
+    ok, status, event_name, z_stop, traj, y_end, nfev, used_radau, msg = (
+        _integrate_piecewise(
+            _checked_rhs(model.rhs, cancel_event),
+            model.events(),
             model.L,
-            last.y[:, -1],
+            model.Lfour,
+            y0,
             rtol,
             atol,
             cancel_event,
+            _JACKET_EVENT_STATUSES,
         )
-        nfev += sol.nfev
-        used_radau |= fallback
-        pieces.append((float(sol.t[-1]), sol))
-        ev = _triggered_event(sol)
-        last = sol
-
-    if ev is not None:
-        status, event_name = _JACKET_EVENT_STATUSES[ev]
-    elif last.status == -1:
-        status, event_name = SimulationStatus.DIVERGED, None
-    else:
-        status, event_name = SimulationStatus.SUCCESS, None
-    z_stop = float(last.t[-1])
-    ok = ev is None and last.status == 0
-    traj = DenseTrajectory(pieces, n_state=4)
-    message = "" if ok else (last.message if last.status == -1 else "")
+    )
     return JacketRun(
         ok=ok,
         status=status,
         event_name=event_name,
         z_stop=z_stop,
         traj=traj,
-        y_end=np.asarray(last.y[:, -1], dtype=float),
+        y_end=y_end,
         nfev=nfev,
         used_radau=used_radau,
-        message=message,
+        message=msg,
         model=model,
     )
 
@@ -558,87 +599,55 @@ def solve_capillary(
 ) -> CapillaryRun:
     """Integrate one capillary ring along the cached jacket trajectory."""
     if model.z_max <= 0.0:
+        uc0 = model.Rc0**2 * model.w0
         return CapillaryRun(
             ok=True,
             status=SimulationStatus.SUCCESS,
             event_name=None,
             z_stop=0.0,
-            traj=DenseTrajectory([(0.0, _ZeroSolution(model.Rc0**2 * model.w0))], 1),
-            uc_end=model.Rc0**2 * model.w0,
+            traj=DenseTrajectory([(0.0, _ConstantSolution([uc0]))], 1),
+            uc_end=uc0,
             nfev=0,
             used_radau=False,
             ring=model.ring_index,
         )
     y0 = np.array([model.Rc0**2 * model.w0], dtype=float)
-    rhs = _checked_rhs(model.rhs, cancel_event)
-    events = model.events()
-    if model.z_max > model.Lfour > 0.0:
-        # The driving (w(z), T(z)) are kinked at the hot/cold boundary;
-        # chain the capillary integration there exactly like the jacket
-        # solver so no step straddles the discontinuity.
-        sol, fallback = _integrate_segment(
-            rhs, events, 0.0, model.Lfour, y0, rtol, atol, cancel_event
+    ok, status, event_name, z_stop, traj, y_end, nfev, used_radau, msg = (
+        _integrate_piecewise(
+            _checked_rhs(model.rhs, cancel_event),
+            model.events(),
+            model.z_max,
+            model.Lfour,
+            y0,
+            rtol,
+            atol,
+            cancel_event,
+            _CAPILLARY_EVENT_STATUSES,
         )
-        nfev = int(sol.nfev)
-        used_radau = fallback
-        if _triggered_event(sol) is None and sol.status == 0:
-            sol2, fallback = _integrate_segment(
-                rhs,
-                events,
-                model.Lfour,
-                model.z_max,
-                sol.y[:, -1],
-                rtol,
-                atol,
-                cancel_event,
-            )
-            nfev += int(sol2.nfev)
-            used_radau |= fallback
-            pieces = [(float(sol.t[-1]), sol), (float(sol2.t[-1]), sol2)]
-            last = sol2
-        else:
-            pieces = [(float(sol.t[-1]), sol)]
-            last = sol
-    else:
-        sol, fallback = _integrate_segment(
-            rhs, events, 0.0, model.z_max, y0, rtol, atol, cancel_event
-        )
-        nfev = int(sol.nfev)
-        used_radau = fallback
-        pieces = [(float(sol.t[-1]), sol)]
-        last = sol
-    ev = _triggered_event(last)
-    if ev is not None:
-        status, event_name = _CAPILLARY_EVENT_STATUSES[ev]
-    elif last.status == -1:
-        status, event_name = SimulationStatus.DIVERGED, None
-    else:
-        status, event_name = SimulationStatus.SUCCESS, None
-    z_stop = float(last.t[-1])
-    traj = DenseTrajectory(pieces, n_state=1)
+    )
     return CapillaryRun(
-        ok=ev is None and last.status == 0,
+        ok=ok,
         status=status,
         event_name=event_name,
         z_stop=z_stop,
         traj=traj,
-        uc_end=float(last.y[0, -1]),
+        uc_end=float(y_end[0]),
         nfev=nfev,
         used_radau=used_radau,
         ring=model.ring_index,
-        message="" if last.status != -1 else last.message,
+        message=msg,
     )
 
 
-class _ZeroSolution:
-    """Trivial dense solution holding a constant 1-state value."""
+class _ConstantSolution:
+    """Trivial dense solution holding a constant ``n``-state vector."""
 
-    def __init__(self, value: float) -> None:
-        self.value = float(value)
+    def __init__(self, y0) -> None:
+        self._y0 = np.atleast_1d(np.asarray(y0, dtype=float))
 
     def sol(self, z):
         z_arr = np.atleast_1d(np.asarray(z, dtype=float))
-        return np.full((1, z_arr.size), self.value)
+        return np.repeat(self._y0[:, None], z_arr.size, axis=1)
 
 
 # --------------------------------------------------------------------------
@@ -765,76 +774,31 @@ def rhs_unreduced(
         raise ValueError(
             f"expected {n_nested} pressure differences, got {len(dPs)}"
         )
-    Pcore = model.Pcore
-    g = model.g
-    sigma = model.sigma
-    N_heat = model.N_heat
-    w_floor = model._w_floor
-    R2_floor = model._R2_floor
-    r2_floor = model._r2_floor
-    floors = []
-    for ring in inputs.rings:
-        floors.append(
-            (1e-16 * ring.Rc0**2, 1e-16 * ring.rc0**2)
-        )
+    floors = [
+        (1e-16 * ring.Rc0**2, 1e-16 * ring.rc0**2)
+        for ring in inputs.rings
+    ]
 
     def rhs(z, y):
         try:
             tau = float(y[0])
-            w = float(y[1])
-            R2w = float(y[2])
-            r2w = float(y[3])
+            w = max(float(y[1]), model._w_floor)
+            R2 = max(float(y[2]) / w, model._R2_floor)
+            r2 = max(float(y[3]) / w, model._r2_floor)
             T = float(y[4])
-            w = max(w, w_floor)
             # ---- jacket (RK_perso.m transcription) ----
-            R2 = R2w / w
-            r2 = r2w / w
-            R2 = max(R2, R2_floor)
-            r2 = max(r2, r2_floor)
-            R = math.sqrt(R2)
-            r = math.sqrt(r2)
-            R2 = R * R
-            r2 = r * r
-            mu = materials.viscosity(T)
-            gam = materials.gamma(T)
-            rho = materials.rho(T)
-            cp = materials.cp(T)
-            area = R2 - r2
-            dwdz = tau / (3.0 * math.pi * mu * area)
-            dR2w = (
-                Pcore * r2 * R2 - gam * r * R * (r + R)
-            ) / (mu * area)
-            dtaudz = (
-                rho * math.pi * area * (w * dwdz - g)
-                - gam * math.pi * (dR2w - R2 * dwdz) / (2.0 * R * w)
-                - gam * math.pi * (dR2w - r2 * dwdz) / (2.0 * r * w)
+            dtaudz, dwdz, dR2w, dTdz = _jacket_derivatives(
+                model, z, tau, w, R2, r2, T
             )
-            Ta = model.ambient(z)
-            dTdz = (
-                R * N_heat * (Ta - T)
-                + R
-                * sigma
-                * (materials.alpha(Ta) * Ta**4 - materials.alpha(T) * T**4)
-            ) * 2.0 / (area * rho * cp * w)
             out = [dtaudz, dwdz, dR2w, dR2w, dTdz]
             # ---- capillaries (RK_perso7/9/11 transcription) ----
             for i in range(n_nested):
-                Rc2w = float(y[5 + 2 * i])
-                rc2w = float(y[6 + 2 * i])
-                Rc2 = Rc2w / w
-                rc2 = rc2w / w
                 Rc2_floor_i, rc2_floor_i = floors[i]
-                Rc2 = max(Rc2, Rc2_floor_i)
-                rc2 = max(rc2, rc2_floor_i)
-                Rc = math.sqrt(Rc2)
-                rc = math.sqrt(rc2)
-                Rc2 = Rc * Rc
-                rc2 = rc * rc
+                Rc2 = max(float(y[5 + 2 * i]) / w, Rc2_floor_i)
+                rc2 = max(float(y[6 + 2 * i]) / w, rc2_floor_i)
                 mu_i = materials.rings[i].viscosity(T)
                 gam_i = materials.rings[i].gamma(T)
-                duc = (
-                    dPs[i] * rc2 * Rc2 - gam_i * rc * Rc * (rc + Rc)
-                ) / (mu_i * (Rc2 - rc2))
+                duc = _annulus_flux_rhs(dPs[i], Rc2, rc2, mu_i, gam_i)
                 out.append(duc)
                 out.append(duc)
             return out

@@ -79,6 +79,9 @@ def test_export_read_round_trip(sim, tmp_path, fmt):
     np.testing.assert_allclose(
         cols["tension_g"], sim.tau / 9.81 * 1e3, rtol=1e-11, atol=1e-9
     )
+    np.testing.assert_allclose(
+        cols["t1_um"], (sim.Rc[0] - sim.rc[0]) * 1e6, rtol=1e-11, atol=1e-9
+    )
     assert "Dcore_um" in names and "Rc1_over_Rcontact" in names
     assert "Dc1_um" in names and "dc1_over_Dc1" in names
 
@@ -91,6 +94,12 @@ def test_export_two_ring_columns(sim2, tmp_path):
         assert f"dc{i}_um" in names
         assert f"t{i}_um" in names
         assert f"dc{i}_over_Dc{i}" in names
+        np.testing.assert_allclose(
+            cols[f"t{i}_um"],
+            (sim2.Rc[i - 1] - sim2.rc[i - 1]) * 1e6,
+            rtol=1e-11,
+            atol=1e-9,
+        )
     assert "Dc2_over_dc1" in names
     assert cols["Dc2_over_dc1"].shape == cols["z_m"].shape
     # ring 2 nests strictly inside ring 1's bore
@@ -105,6 +114,10 @@ def test_export_txt_is_tab_separated(sim, tmp_path):
     header = next(ln for ln in lines if not ln.startswith("#"))
     assert "\t" in header
     assert header.split("\t")[0] == "z_m"
+    _, _, cols = read_results_table(path)
+    np.testing.assert_allclose(
+        cols["t1_um"], (sim.Rc[0] - sim.rc[0]) * 1e6, rtol=1e-11, atol=1e-9
+    )
 
 
 def test_export_failure_run_includes_diagnostics(tmp_path):
