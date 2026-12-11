@@ -33,6 +33,15 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 __all__ = [
+    "DEFAULT_CANE_FEED_MM_MIN",
+    "DEFAULT_CANE_S_STACK",
+    "DEFAULT_CANE_TENSION_G",
+    "DEFAULT_CANE_TMAX_MAX_C",
+    "DEFAULT_CANE_TMAX_MIN_C",
+    "CaneDrawInputs",
+    "CaneDrawResult",
+    "CaneSweepInputs",
+    "CaneSweepResult",
     "DerivedTargets",
     "FailureDiagnostics",
     "InputError",
@@ -215,6 +224,12 @@ DEFAULT_OPTIM_PCORE_MIN_MBAR = 10.0
 DEFAULT_OPTIM_PCORE_MAX_MBAR = 20.0
 DEFAULT_OPTIM_PCAP_MIN_MBAR = 50.0
 DEFAULT_OPTIM_PCAP_MAX_MBAR = 150.0
+
+DEFAULT_CANE_S_STACK = 5.0
+DEFAULT_CANE_FEED_MM_MIN = 4.0
+DEFAULT_CANE_TENSION_G = 84.0
+DEFAULT_CANE_TMAX_MIN_C = 1650.0
+DEFAULT_CANE_TMAX_MAX_C = 2200.0
 
 MAX_NESTED_RINGS = 3
 
@@ -425,6 +440,88 @@ class OptimizationInputs:
                 raise InputError(
                     f"Pcap_{i + 1} window is empty ([{lo}, {hi}] Pa)."
                 )
+
+
+def _check_finite_scalar(name: str, value: object) -> float:
+    """Validate that ``value`` is a finite non-boolean numeric scalar."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InputError(
+            f"{name} must be a scalar number (got {type(value).__name__})."
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise InputError(f"{name} must be finite (got {value}).")
+    return fval
+
+
+@dataclass(frozen=True)
+class CaneDrawInputs:
+    """Target draw-down and temperature search window for ambient cane draw."""
+
+    S_stack_target: float = DEFAULT_CANE_S_STACK
+    Tmax_min_C: float = DEFAULT_CANE_TMAX_MIN_C
+    Tmax_max_C: float = DEFAULT_CANE_TMAX_MAX_C
+
+    def validate(self) -> None:
+        """Raise :class:`InputError` on invalid cane-draw config."""
+        s_target = _check_finite_scalar("S_stack_target", self.S_stack_target)
+        t_min = _check_finite_scalar("Tmax_min_C", self.Tmax_min_C)
+        t_max = _check_finite_scalar("Tmax_max_C", self.Tmax_max_C)
+        if s_target <= 1.0:
+            raise InputError(
+                f"Target S_stack must exceed 1.0 (got {s_target})."
+            )
+        if t_min <= 0.0:
+            raise InputError(
+                f"Tmax_min_C must be positive (got {t_min} C)."
+            )
+        if t_max <= t_min:
+            raise InputError(
+                f"Tmax_max_C must exceed Tmax_min_C "
+                f"(got [{t_min}, {t_max}] C)."
+            )
+
+
+@dataclass(frozen=True)
+class CaneSweepInputs:
+    """1D parameter sweep specification for ambient cane drawing."""
+
+    parameter: str
+    start: float
+    stop: float
+    n_points: int = 7
+
+    def validate(self) -> None:
+        """Raise :class:`InputError` on invalid sweep parameters."""
+        if self.parameter not in {"S_stack", "tension"}:
+            raise InputError(
+                f"Sweep parameter must be 'S_stack' or 'tension' "
+                f"(got {self.parameter!r})."
+            )
+        if (
+            isinstance(self.n_points, bool)
+            or not isinstance(self.n_points, int)
+            or not 2 <= self.n_points <= 50
+        ):
+            raise InputError(
+                f"n_points must be an integer in 2..50 (got {self.n_points})."
+            )
+        start = _check_finite_scalar("start", self.start)
+        stop = _check_finite_scalar("stop", self.stop)
+        if self.parameter == "S_stack":
+            if start <= 1.0 or stop <= 1.0:
+                raise InputError(
+                    "Sweep S_stack bounds must exceed 1.0 "
+                    f"(got [{start}, {stop}])."
+                )
+        elif start <= 0.0 or stop <= 0.0:
+            raise InputError(
+                f"Sweep tension bounds must be positive (got [{start}, {stop}])."
+            )
+        if math.isclose(start, stop, rel_tol=1e-12, abs_tol=1e-15):
+            raise InputError(
+                f"Sweep start and stop must differ (got {start} and {stop})."
+            )
 
 
 # --------------------------------------------------------------------------
@@ -751,6 +848,91 @@ class OptimizationResult:
         return self.ok or (
             math.isfinite(self.Tmax_C) and self.Tmax_C > 0.0
         )
+
+
+@dataclass
+class CaneDrawResult:
+    """Outcome of a 1D ambient-pressure cane draw temperature solve."""
+
+    status: SimulationStatus
+    S_stack_target: float
+    Tmax_C: float = 0.0
+    tau0: float = 0.0
+    S_stack: float = math.nan
+    S_ie_st: float = math.nan
+    S_ce_st: tuple[float, ...] = ()
+    result: SimulationResult | None = None
+    message: str = ""
+    advice: str = ""
+    elapsed_s: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.status == SimulationStatus.SUCCESS
+
+    def _has_traj(self) -> bool:
+        return self.result is not None and len(self.result.z) > 0
+
+    @property
+    def OD_c(self) -> float:
+        """Final cane outer diameter ``2 R(z_end)`` [m]."""
+        if not self._has_traj():
+            return math.nan
+        return float(2.0 * self.result.R[-1])
+
+    @property
+    def ID_c(self) -> float:
+        """Final cane inner bore diameter ``2 r(z_end)`` [m]."""
+        if not self._has_traj():
+            return math.nan
+        return float(2.0 * self.result.r[-1])
+
+    @property
+    def D_core_c(self) -> float:
+        """Final cane core diameter [m]."""
+        if not self._has_traj():
+            return math.nan
+        return float(self.result.D_core[-1])
+
+    @property
+    def d_c(self) -> tuple[float, ...]:
+        """Final cane capillary bore diameters [m]."""
+        if not self._has_traj() or not self.result.rc:
+            return ()
+        return tuple(float(2.0 * rc[-1]) for rc in self.result.rc)
+
+    @property
+    def t_c(self) -> tuple[float, ...]:
+        """Final cane capillary wall thicknesses [m]."""
+        if not self._has_traj() or not self.result.Rc or not self.result.rc:
+            return ()
+        return tuple(
+            float(Rc[-1] - rc[-1])
+            for Rc, rc in zip(self.result.Rc, self.result.rc, strict=True)
+        )
+
+
+@dataclass
+class CaneSweepResult:
+    """Outcome of a 1D ambient-pressure cane drawing sweep."""
+
+    status: SimulationStatus
+    parameter: str
+    values: np.ndarray
+    Tmax_C: np.ndarray
+    S_stack: np.ndarray
+    S_ie_st: np.ndarray
+    S_ce_st: tuple[np.ndarray, ...]
+    OD_c: np.ndarray
+    max_contact: np.ndarray
+    statuses: tuple[SimulationStatus, ...]
+    runs: tuple[CaneDrawResult, ...]
+    message: str = ""
+    elapsed_s: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.status == SimulationStatus.SUCCESS
 
 
 ProgressCallback = Callable[[str, float], None]

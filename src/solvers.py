@@ -27,6 +27,10 @@ from scipy.optimize import brentq, least_squares
 from src.expressions import ExpressionError
 from src.materials import MaterialSet
 from src.models import (
+    CaneDrawInputs,
+    CaneDrawResult,
+    CaneSweepInputs,
+    CaneSweepResult,
     DerivedTargets,
     FailureDiagnostics,
     InputError,
@@ -57,6 +61,9 @@ from src.physics import (
 __all__ = [
     "DeltaPSolution",
     "TensionSolution",
+    "compute_cane_scaling_profiles",
+    "run_cane_draw",
+    "run_cane_sweep",
     "run_direct_simulation",
     "run_optimization",
     "solve_capillary_delta_p",
@@ -967,4 +974,475 @@ def _grade(
             "final-fiber targets."
         ),
         cost,
+    )
+
+
+# --------------------------------------------------------------------------
+# Ambient-pressure stack -> cane drawing & 1D sweep
+# --------------------------------------------------------------------------
+
+
+def compute_cane_scaling_profiles(
+    result: SimulationResult,
+) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, ...]]:
+    """Axial ``(S_stack(z), S_ie_st(z), (S_ce_st_1(z), ...))`` from an ODE run.
+
+    Single canonical extractor shared by the cane-draw solver and axial plots:
+
+    * ``S_stack(z) = sqrt(w(z) / w0)``
+    * ``S_ie_st(z) = S_stack(z) * (r(z) / r0)``
+    * ``S_ce_st,i(z) = S_stack(z) * (rc_i(z) / rc0_i)``
+    """
+    inp = result.inputs
+    w_arr = np.asarray(result.w, dtype=float)
+    r_arr = np.asarray(result.r, dtype=float)
+    s_stack = np.sqrt(np.maximum(w_arr / inp.w0, 0.0))
+    s_ie = s_stack * (r_arr / inp.r0)
+    s_ce = tuple(
+        s_stack * (np.asarray(rc_i, dtype=float) / ring.rc0)
+        for rc_i, ring in zip(result.rc, inp.rings, strict=True)
+    )
+    return s_stack, s_ie, s_ce
+
+
+def _ambient_cane_inputs(
+    inputs: SimulationInputs, tmax_c: float | None = None
+) -> SimulationInputs:
+    """Return a copy with pressures hard-locked to ambient ``0 Pa``."""
+    kw: dict = {
+        "Pcore": 0.0,
+        "Pcap": (0.0,) * len(inputs.rings),
+    }
+    if tmax_c is not None:
+        kw["Tmax_C"] = float(tmax_c)
+    return inputs.with_process(**kw)
+
+
+def _select_cane_bracket(
+    t_grid: np.ndarray,
+    evaluations: list[tuple[float, float | None, SimulationStatus]],
+) -> tuple[float, float] | None:
+    """Pick the tightest sign-change bracket ``[T_lo, T_hi]`` on ``t_grid``."""
+    candidates: list[tuple[int, float, float, float]] = []
+    for k in range(len(t_grid) - 1):
+        f_lo, s_lo, _ = evaluations[k]
+        f_hi, s_hi, _ = evaluations[k + 1]
+        if f_lo <= 0.0 <= f_hi:
+            valid_count = int(s_lo is not None) + int(s_hi is not None)
+            span = float(t_grid[k + 1] - t_grid[k])
+            score = abs(f_lo) + abs(f_hi)
+            candidates.append((-valid_count, span, score, float(k)))
+    if not candidates:
+        return None
+    candidates.sort()
+    k_best = int(candidates[0][3])
+    return float(t_grid[k_best]), float(t_grid[k_best + 1])
+
+
+def _infeasible_cane_advice(
+    s_target: float,
+    t_min: float,
+    t_max: float,
+    evaluations: list[tuple[float, float | None, SimulationStatus]],
+) -> tuple[str, str]:
+    """Generate directional advice when ``S_stack_target`` is unbracketed."""
+    finite_s = [s for _, s, _st in evaluations if s is not None]
+    residuals = [f for f, _, _ in evaluations]
+    if residuals and residuals[0] > 0.0:
+        best_s = min(finite_s) if finite_s else math.inf
+        s_txt = f"{best_s:.4g}" if math.isfinite(best_s) else "blow-up"
+        msg = (
+            f"Minimum temperature Tmax_min = {t_min:.1f} C already exceeded "
+            f"target S_stack = {s_target:.4g} (lowest S_stack = {s_txt})."
+        )
+        return (
+            msg,
+            "Lower Tmax min, reduce draw tension, or raise target S_stack.",
+        )
+    if all(f < 0.0 for f in residuals):
+        best_s = max(finite_s) if finite_s else 1.0
+        msg = (
+            f"Target S_stack = {s_target:.4g} was not reached inside "
+            f"[{t_min:.1f}, {t_max:.1f}] C (highest S_stack = {best_s:.4g})."
+        )
+        return (
+            msg,
+            "Raise Tmax max, increase draw tension, or lower target S_stack.",
+        )
+    msg = (
+        f"No monotone sign-change bracket found for S_stack = {s_target:.4g} "
+        f"inside [{t_min:.1f}, {t_max:.1f}] C."
+    )
+    return (
+        msg,
+        "Adjust the Tmax search window or draw tension and retry.",
+    )
+
+
+def run_cane_draw(
+    inputs: SimulationInputs,
+    cane_cfg: CaneDrawInputs,
+    *,
+    dz: float = DEFAULT_DZ,
+    rtol: float = DEFAULT_RTOL,
+    warm_Tmax_C: float | None = None,
+    cancel_event=None,
+    progress: ProgressCallback | None = None,
+) -> CaneDrawResult:
+    """Solve ``Tmax`` via 1D Brent to hit ``S_stack`` at ambient pressure.
+
+    All internal pressures are strictly hard-locked to ``0 Pa``
+    (``Pcore = 0.0`` and ``Pcap = (0.0, ...)``).  Returns structured
+    diagnostics on invalid inputs, infeasibility, collapse, or
+    cancellation without raising unhandled exceptions.
+    """
+    start = time.perf_counter()
+    try:
+        if not isinstance(inputs, SimulationInputs):
+            raise InputError("inputs must be a SimulationInputs instance.")
+        if not isinstance(cane_cfg, CaneDrawInputs):
+            raise InputError("cane_cfg must be a CaneDrawInputs instance.")
+        cane_cfg.validate()
+        base_inputs = _ambient_cane_inputs(inputs)
+        base_inputs.validate()
+        materials = MaterialSet.build(base_inputs)
+        materials.validate(base_inputs)
+    except (InputError, ExpressionError, TypeError, ValueError) as exc:
+        return CaneDrawResult(
+            status=SimulationStatus.INPUT_ERROR,
+            S_stack_target=getattr(cane_cfg, "S_stack_target", math.nan),
+            message=f"Invalid cane drawing inputs: {exc}",
+            advice="Fix the highlighted stack/process fields and retry.",
+            elapsed_s=time.perf_counter() - start,
+        )
+
+    s_target = float(cane_cfg.S_stack_target)
+    t_min = float(cane_cfg.Tmax_min_C)
+    t_max = float(cane_cfg.Tmax_max_C)
+    L = base_inputs.L
+
+    def eval_point(
+        t_val: float, rtol_inner: float, xtol_inner: float
+    ) -> tuple[float, float | None, SimulationStatus]:
+        _check_cancel(cancel_event)
+        proc = base_inputs.with_process(Tmax_C=float(t_val))
+        tension = solve_initial_tension(
+            proc,
+            materials,
+            rtol=rtol_inner,
+            xtol=xtol_inner,
+            cancel_event=cancel_event,
+        )
+        run = tension.run
+        if run is None:
+            return (+20.0, None, SimulationStatus.DIVERGED)
+        tension_ok = tension.converged or (
+            run.ok and tension.residual <= _TENSION_NEAR_TOL
+        )
+        if run.ok and tension_ok:
+            wL = float(run.y_end[1])
+            s_val = math.sqrt(max(wL / base_inputs.w0, 0.0))
+            if (wL - base_inputs.w0) <= _NO_DRAW_REL_TOL * base_inputs.w0:
+                return (
+                    (1.0 - s_target) / s_target,
+                    s_val,
+                    SimulationStatus.NO_DRAW,
+                )
+            return ((s_val - s_target) / s_target, s_val, SimulationStatus.SUCCESS)
+        xi = 1.0 + (L - run.z_stop) / L if L > 0.0 else 2.0
+        if run.ok:
+            tau_L = float(run.y_end[0])
+            if tau_L < base_inputs.tension:
+                return (+10.0 * xi, None, SimulationStatus.VELOCITY_BLOWUP)
+            return (-10.0 * xi, None, SimulationStatus.TENSION_LOSS)
+        if run.status in _TENSION_NEGATIVE:
+            return (-10.0 * xi, None, run.status)
+        return (+10.0 * xi, None, run.status)
+
+    try:
+        bracket: tuple[float, float] | None = None
+        if (
+            warm_Tmax_C is not None
+            and math.isfinite(warm_Tmax_C)
+            and t_min < warm_Tmax_C < t_max
+        ):
+            w_lo = max(t_min, float(warm_Tmax_C) - 35.0)
+            w_hi = min(t_max, float(warm_Tmax_C) + 35.0)
+            if w_hi > w_lo:
+                f_lo, _, _ = eval_point(w_lo, 1e-7, 1e-9)
+                f_hi, _, _ = eval_point(w_hi, 1e-7, 1e-9)
+                if f_lo <= 0.0 <= f_hi:
+                    bracket = (w_lo, w_hi)
+
+        if bracket is None:
+            _notify(progress, "Scanning Tmax window", 0.1)
+            n_grid = max(7, min(11, math.ceil((t_max - t_min) / 60.0) + 1))
+            t_grid = np.linspace(t_min, t_max, n_grid)
+            evals: list[tuple[float, float | None, SimulationStatus]] = []
+            for start_i in range(0, len(t_grid), 4):
+                chunk = t_grid[start_i : start_i + 4]
+                evals.extend(
+                    _scan_grid(
+                        chunk,
+                        lambda t: eval_point(float(t), 1e-6, 1e-7),
+                        cancel_event,
+                    )
+                )
+                bracket = _select_cane_bracket(
+                    t_grid[: len(evals)], evals
+                )
+                if bracket is not None:
+                    break
+            if bracket is None:
+                msg, adv = _infeasible_cane_advice(
+                    s_target, t_min, t_max, evals
+                )
+                return CaneDrawResult(
+                    status=SimulationStatus.INFEASIBLE,
+                    S_stack_target=s_target,
+                    message=msg,
+                    advice=adv,
+                    elapsed_s=time.perf_counter() - start,
+                )
+
+        _notify(progress, "Refining Tmax (Brent)", 0.45)
+
+        def f_brent(t_val: float) -> float:
+            val, _, _ = eval_point(t_val, 1e-7, 1e-9)
+            return val
+
+        tmax_star = float(
+            brentq(f_brent, bracket[0], bracket[1], xtol=1e-4, maxiter=60)
+        )
+
+        _notify(progress, "Integrating final cane trajectory", 0.75)
+        final_inputs = base_inputs.with_process(Tmax_C=tmax_star)
+        sim = run_direct_simulation(
+            final_inputs, dz=dz, rtol=rtol, cancel_event=cancel_event
+        )
+
+        s_stack = math.nan
+        s_ie_st = math.nan
+        s_ce_st: tuple[float, ...] = ()
+        if len(sim.z) > 0:
+            s_st_z, s_ie_z, s_ce_z = compute_cane_scaling_profiles(sim)
+            s_stack = float(s_st_z[-1])
+            s_ie_st = float(s_ie_z[-1])
+            s_ce_st = tuple(float(arr[-1]) for arr in s_ce_z)
+
+        if not sim.ok:
+            diag = sim.diagnostics
+            base_msg = diag.message if diag else "Final simulation failed."
+            base_adv = (
+                diag.advice
+                if diag
+                else "Adjust draw tension, Tmax window, or stack dimensions."
+            )
+            if sim.status == SimulationStatus.CAPILLARY_COLLAPSE:
+                base_adv = (
+                    base_adv
+                    + " Increasing draw tension or lowering target S_stack "
+                    "reduces capillary collapse at ambient pressure."
+                )
+            return CaneDrawResult(
+                status=sim.status,
+                S_stack_target=s_target,
+                Tmax_C=tmax_star,
+                tau0=sim.tau0,
+                S_stack=s_stack,
+                S_ie_st=s_ie_st,
+                S_ce_st=s_ce_st,
+                result=sim,
+                message=base_msg,
+                advice=base_adv,
+                elapsed_s=time.perf_counter() - start,
+            )
+
+        err = abs(s_stack - s_target) / s_target
+        _notify(progress, "Cane draw finished", 1.0)
+        if math.isfinite(err) and err <= 1e-4:
+            return CaneDrawResult(
+                status=SimulationStatus.SUCCESS,
+                S_stack_target=s_target,
+                Tmax_C=tmax_star,
+                tau0=sim.tau0,
+                S_stack=s_stack,
+                S_ie_st=s_ie_st,
+                S_ce_st=s_ce_st,
+                result=sim,
+                message=(
+                    f"Converged at Tmax = {tmax_star:.2f} C "
+                    f"(rel err {err:.2e})."
+                ),
+                advice="Inspect emergent scaling or push back to Cane & Stack.",
+                elapsed_s=time.perf_counter() - start,
+            )
+        return CaneDrawResult(
+            status=SimulationStatus.INFEASIBLE,
+            S_stack_target=s_target,
+            Tmax_C=tmax_star,
+            tau0=sim.tau0,
+            S_stack=s_stack,
+            S_ie_st=s_ie_st,
+            S_ce_st=s_ce_st,
+            result=sim,
+            message=(
+                f"Solved Tmax = {tmax_star:.2f} C yielded S_stack = "
+                f"{s_stack:.5g} (target {s_target:.5g}, rel err {err:.2e})."
+            ),
+            advice="Check Tmax bounds, draw tension, or furnace profile.",
+            elapsed_s=time.perf_counter() - start,
+        )
+    except ComputationCancelled:
+        return CaneDrawResult(
+            status=SimulationStatus.CANCELLED,
+            S_stack_target=s_target,
+            message="Cane draw computation cancelled by the user.",
+            advice="No action required.",
+            elapsed_s=time.perf_counter() - start,
+        )
+    except Exception as exc:  # noqa: BLE001 - last-resort safety net
+        return CaneDrawResult(
+            status=SimulationStatus.DIVERGED,
+            S_stack_target=s_target,
+            message=f"Unexpected internal error: {exc!r}",
+            advice="Check stack geometry and material laws.",
+            elapsed_s=time.perf_counter() - start,
+        )
+
+
+def run_cane_sweep(
+    inputs: SimulationInputs,
+    cane_cfg: CaneDrawInputs,
+    sweep_cfg: CaneSweepInputs,
+    *,
+    dz: float = DEFAULT_DZ,
+    rtol: float = DEFAULT_RTOL,
+    cancel_event=None,
+    progress: ProgressCallback | None = None,
+) -> CaneSweepResult:
+    """Run a 1D ambient-pressure sweep over ``S_stack`` or ``tension``."""
+    start = time.perf_counter()
+
+    def _error_sweep(
+        status: SimulationStatus, msg: str, param: str = "S_stack"
+    ) -> CaneSweepResult:
+        empty = np.array([], dtype=float)
+        return CaneSweepResult(
+            status=status,
+            parameter=param,
+            values=empty,
+            Tmax_C=empty,
+            S_stack=empty,
+            S_ie_st=empty,
+            S_ce_st=(),
+            OD_c=empty,
+            max_contact=empty,
+            statuses=(),
+            runs=(),
+            message=msg,
+            elapsed_s=time.perf_counter() - start,
+        )
+
+    try:
+        if not isinstance(inputs, SimulationInputs):
+            raise InputError("inputs must be a SimulationInputs instance.")
+        if not isinstance(cane_cfg, CaneDrawInputs):
+            raise InputError("cane_cfg must be a CaneDrawInputs instance.")
+        if not isinstance(sweep_cfg, CaneSweepInputs):
+            raise InputError("sweep_cfg must be a CaneSweepInputs instance.")
+        sweep_cfg.validate()
+        cane_cfg.validate()
+        base_inputs = _ambient_cane_inputs(inputs)
+        base_inputs.validate()
+        MaterialSet.build(base_inputs).validate(base_inputs)
+    except (InputError, ExpressionError, TypeError, ValueError) as exc:
+        return _error_sweep(
+            SimulationStatus.INPUT_ERROR,
+            f"Invalid sweep inputs: {exc}",
+            getattr(sweep_cfg, "parameter", "S_stack"),
+        )
+
+    n_pts = int(sweep_cfg.n_points)
+    nb = base_inputs.nb_nested
+    values = np.linspace(float(sweep_cfg.start), float(sweep_cfg.stop), n_pts)
+    tmax_arr = np.full(n_pts, math.nan, dtype=float)
+    s_stack_arr = np.full(n_pts, math.nan, dtype=float)
+    s_ie_arr = np.full(n_pts, math.nan, dtype=float)
+    s_ce_arrs = tuple(np.full(n_pts, math.nan, dtype=float) for _ in range(nb))
+    odc_arr = np.full(n_pts, math.nan, dtype=float)
+    contact_arr = np.full(n_pts, math.nan, dtype=float)
+    statuses: list[SimulationStatus] = [SimulationStatus.CANCELLED] * n_pts
+    runs: list[CaneDrawResult] = []
+
+    warm_t: float | None = None
+    cancelled = False
+    for k, val in enumerate(values):
+        _notify(
+            progress,
+            f"Sweep point {k + 1}/{n_pts}",
+            float(k) / float(n_pts),
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+        if sweep_cfg.parameter == "S_stack":
+            step_inputs = base_inputs
+            step_cfg = CaneDrawInputs(
+                S_stack_target=float(val),
+                Tmax_min_C=cane_cfg.Tmax_min_C,
+                Tmax_max_C=cane_cfg.Tmax_max_C,
+            )
+        else:
+            step_inputs = base_inputs.with_process(tension=float(val))
+            step_cfg = cane_cfg
+        res = run_cane_draw(
+            step_inputs,
+            step_cfg,
+            dz=dz,
+            rtol=rtol,
+            warm_Tmax_C=warm_t,
+            cancel_event=cancel_event,
+        )
+        runs.append(res)
+        statuses[k] = res.status
+        if res.status == SimulationStatus.CANCELLED:
+            cancelled = True
+            break
+        if res.ok:
+            warm_t = res.Tmax_C
+            tmax_arr[k] = res.Tmax_C
+            s_stack_arr[k] = res.S_stack
+            s_ie_arr[k] = res.S_ie_st
+            for i in range(min(nb, len(res.S_ce_st))):
+                s_ce_arrs[i][k] = res.S_ce_st[i]
+            odc_arr[k] = res.OD_c
+            if res.result is not None and res.result.max_rc1_over_rcontact is not None:
+                contact_arr[k] = float(res.result.max_rc1_over_rcontact)
+
+    n_ok = sum(1 for st in statuses if st == SimulationStatus.SUCCESS)
+    if cancelled:
+        status = SimulationStatus.CANCELLED
+        msg = f"Sweep cancelled ({n_ok}/{n_pts} points completed)."
+    elif n_ok > 0:
+        status = SimulationStatus.SUCCESS
+        msg = f"Sweep completed: {n_ok}/{n_pts} points converged."
+    else:
+        status = SimulationStatus.INFEASIBLE
+        msg = "No sweep point converged inside the Tmax window."
+    _notify(progress, msg, 1.0)
+    return CaneSweepResult(
+        status=status,
+        parameter=sweep_cfg.parameter,
+        values=values,
+        Tmax_C=tmax_arr,
+        S_stack=s_stack_arr,
+        S_ie_st=s_ie_arr,
+        S_ce_st=s_ce_arrs,
+        OD_c=odc_arr,
+        max_contact=contact_arr,
+        statuses=tuple(statuses),
+        runs=tuple(runs),
+        message=msg,
+        elapsed_s=time.perf_counter() - start,
     )

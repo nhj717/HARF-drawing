@@ -71,7 +71,7 @@ def test_all_tabs_instantiated(window: MainWindow) -> None:
     ]
     assert labels == [
         "Parameters", "Jacket", "Capillaries", "Direct computation",
-        "Optimization", "Cane & Stack",
+        "Optimization", "Cane & Stack", "Cane Drawing",
     ]
     assert window.windowTitle() == "HARF Drawing Simulation Workstation"
 

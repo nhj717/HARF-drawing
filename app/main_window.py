@@ -1,4 +1,4 @@
-"""Main workstation window: 6-tab layout, menu/toolbar, config I/O.
+"""Main workstation window: 7-tab layout, menu/toolbar, config I/O.
 
 ``MainWindow`` wires the six tabs together, owns the worker lifecycle
 (asynchronous runs with cooperative cancellation and a graceful
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.dialogs.update_dialog import UpdateDialog
+from app.tabs.tab_cane_drawing import CaneDrawingTab
 from app.tabs.tab_capillaries import CapillariesTab
 from app.tabs.tab_direct import DirectTab
 from app.tabs.tab_jacket import JacketTab
@@ -37,14 +38,22 @@ from app.updater import GITHUB_URL, get_app_version, resource_root
 from app.widgets.cross_section_canvas import CrossSectionCanvas
 from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.plot_canvas import PlotCanvas
-from app.workers import OptimizationWorker, SimulationWorker
+from app.workers import (
+    CaneDrawWorker,
+    CaneSweepWorker,
+    OptimizationWorker,
+    SimulationWorker,
+)
 from src.io_utils import (
     load_config_json,
     read_ui_state,
     save_config_json,
 )
 from src.models import (
+    CaneDrawInputs,
+    CaneDrawResult,
     OptimizationResult,
+    RingSpec,
     SimulationInputs,
     compute_derived_targets,
     default_optimization_inputs,
@@ -102,6 +111,7 @@ class MainWindow(QMainWindow):
         self.direct_tab = DirectTab()
         self.optimization_tab = OptimizationTab()
         self.scaling_tab = ScalingTab()
+        self.cane_drawing_tab = CaneDrawingTab()
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self.parameter_tab, "Parameters")
@@ -110,6 +120,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.direct_tab, "Direct computation")
         self.tabs.addTab(self.optimization_tab, "Optimization")
         self.tabs.addTab(self.scaling_tab, "Cane & Stack")
+        self.tabs.addTab(self.cane_drawing_tab, "Cane Drawing")
         self.setCentralWidget(self.tabs)
         # Never elide ("...") the six tab titles when the window narrows:
         # disable elision + tab expansion and allow scroll buttons instead.
@@ -122,6 +133,7 @@ class MainWindow(QMainWindow):
 
         self._direct_worker: SimulationWorker | None = None
         self._optimization_worker: OptimizationWorker | None = None
+        self._cane_worker: CaneDrawWorker | CaneSweepWorker | None = None
         self._update_dialog: UpdateDialog | None = None
         # Last successfully built inputs (skips no-op cross-tab refreshes).
         self._last_cross_tab_inputs: SimulationInputs | None = None
@@ -264,6 +276,18 @@ class MainWindow(QMainWindow):
         self.optimization_tab.set_inputs_provider(self.build_inputs)
         self.scaling_tab.pull_requested.connect(self._on_scaling_pull)
         self.scaling_tab.push_requested.connect(self._on_scaling_push)
+        self.cane_drawing_tab.run_requested.connect(self.run_cane_draw)
+        self.cane_drawing_tab.sweep_requested.connect(self.run_cane_sweep)
+        self.cane_drawing_tab.pull_stack_requested.connect(
+            self._on_cane_pull_stack
+        )
+        self.cane_drawing_tab.push_scaling_requested.connect(
+            self._on_cane_push_scaling
+        )
+        self.cane_drawing_tab.state_changed.connect(self._schedule_autosave)
+        self.cane_drawing_tab.state_changed.connect(
+            self._refresh_cane_pre_run_profile
+        )
         self._refresh_cross_tab_state()
 
     @contextlib.contextmanager
@@ -311,6 +335,17 @@ class MainWindow(QMainWindow):
         self.direct_tab.refresh_pre_run_profile(inputs)
         self.optimization_tab.refresh_pre_run_profile(inputs)
         self.optimization_tab.update_preview(inputs)
+        self._refresh_cane_pre_run_profile()
+
+    def _refresh_cane_pre_run_profile(self) -> None:
+        """Update Tab 7's inherited furnace profile before its first run."""
+        if self._suppress_refresh:
+            return
+        try:
+            cane_inputs, _cfg = self.build_cane_inputs()
+        except (TypeError, ValueError):
+            return
+        self.cane_drawing_tab.refresh_pre_run_profile(cane_inputs)
 
     # -- input assembly -----------------------------------------------------------
     def build_inputs(self) -> SimulationInputs:
@@ -322,6 +357,38 @@ class MainWindow(QMainWindow):
         nb_nested = self.capillaries_tab.nb_nested
         fields.update(self.direct_tab.to_fields(nb_nested))
         return SimulationInputs(**fields)
+
+    def build_cane_inputs(self) -> tuple[SimulationInputs, CaneDrawInputs]:
+        """Merge Stage-1 stack geometry with inherited furnace & silica laws.
+
+        All internal pressures are hard-locked to ambient ``0 Pa`` and no
+        outer jacket geometry is read from ``JacketTab``.
+        """
+        fields: dict = {}
+        fields.update(self.parameter_tab.to_fields())
+        fields.update(self.jacket_tab.to_fields())
+        fields.update(self.cane_drawing_tab.to_process_fields())
+        r0, R0, ring_pairs, n_cap = self.cane_drawing_tab.to_stack_geometry()
+        nb = len(ring_pairs)
+        cap_tab = self.capillaries_tab
+        rings = tuple(
+            RingSpec(
+                Rc0=rc_o,
+                rc0=rc_i,
+                gamma_expr=cap_tab.gammaEdits[i].text().strip(),
+                viscosity_expr=cap_tab.viscEdits[i].text().strip(),
+            )
+            for i, (rc_o, rc_i) in enumerate(ring_pairs)
+        )
+        cane_cfg = self.cane_drawing_tab.to_draw_inputs()
+        fields["r0"] = r0
+        fields["R0"] = R0
+        fields["rings"] = rings
+        fields["n_capillaries"] = n_cap
+        fields["Tmax_C"] = 0.5 * (cane_cfg.Tmax_min_C + cane_cfg.Tmax_max_C)
+        fields["Pcore"] = 0.0
+        fields["Pcap"] = (0.0,) * nb
+        return SimulationInputs(**fields), cane_cfg
 
     # -- worker orchestration ------------------------------------------------------
     def run_direct(self) -> None:
@@ -349,6 +416,51 @@ class MainWindow(QMainWindow):
         self.optimization_tab.attach_worker(self._optimization_worker)
         self.statusBar().showMessage("Optimization running...")
         self._autosave()
+
+    def run_cane_draw(self) -> None:
+        if self._cane_worker is not None and self._cane_worker.isRunning():
+            self.statusBar().showMessage("A cane drawing job is already running.")
+            return
+        inputs, cane_cfg = self.build_cane_inputs()
+        self._cane_worker = CaneDrawWorker(inputs, cane_cfg, parent=self)
+        self.cane_drawing_tab.attach_draw_worker(self._cane_worker)
+        self.statusBar().showMessage("Solving cane draw Tmax...")
+        self._autosave()
+
+    def run_cane_sweep(self) -> None:
+        if self._cane_worker is not None and self._cane_worker.isRunning():
+            self.statusBar().showMessage("A cane drawing job is already running.")
+            return
+        inputs, cane_cfg = self.build_cane_inputs()
+        sweep_cfg = self.cane_drawing_tab.to_sweep_inputs()
+        self._cane_worker = CaneSweepWorker(
+            inputs, cane_cfg, sweep_cfg, parent=self
+        )
+        self.cane_drawing_tab.attach_sweep_worker(self._cane_worker)
+        self.statusBar().showMessage("Running cane drawing sweep...")
+        self._autosave()
+
+    def _on_cane_pull_stack(self) -> None:
+        """Copy Stage-1 stack geometry from Cane & Stack into Cane Drawing."""
+        try:
+            stack, n_cap = self.scaling_tab.current_stack_for_draw()
+        except (TypeError, ValueError) as exc:
+            self.statusBar().showMessage(f"Cannot pull stack: {exc}")
+            return
+        self.cane_drawing_tab.apply_pulled_stack(stack, n_cap)
+        self.statusBar().showMessage("Stack pulled into Cane Drawing.")
+
+    def _on_cane_push_scaling(self, res: CaneDrawResult) -> None:
+        """Push ODE-derived scaling factors back into Cane & Stack."""
+        if res is None or not res.ok:
+            return
+        self.scaling_tab.apply_cane_draw_scaling(
+            res.S_stack, res.S_ie_st, res.S_ce_st
+        )
+        self.tabs.setCurrentWidget(self.scaling_tab)
+        self.statusBar().showMessage(
+            "Cane Drawing scaling pushed to Cane & Stack."
+        )
 
     def _on_direct_result(self, result) -> None:
         if result is not None and result.ok:
@@ -499,6 +611,7 @@ class MainWindow(QMainWindow):
             "optim_pcap_min": [e.text() for e in o.pcapMinEdits],
             "optim_pcap_max": [e.text() for e in o.pcapMaxEdits],
             "scaling": self.scaling_tab.collect_state(),
+            "cane_drawing": self.cane_drawing_tab.collect_state(),
         }
 
     def _apply_ui_state(self, state: dict) -> None:
@@ -523,6 +636,9 @@ class MainWindow(QMainWindow):
         scaling_state = state.get("scaling")
         if isinstance(scaling_state, dict):
             self.scaling_tab.apply_state(scaling_state)
+        cane_state = state.get("cane_drawing")
+        if isinstance(cane_state, dict):
+            self.cane_drawing_tab.apply_state(cane_state)
 
     def load_config(self, path: str | Path) -> None:
         # Restored widget values must never look like user edits (and
@@ -631,7 +747,11 @@ class MainWindow(QMainWindow):
         if self._update_dialog is not None:
             self._update_dialog.close()
             self._update_dialog = None
-        for worker in (self._direct_worker, self._optimization_worker):
+        for worker in (
+            self._direct_worker,
+            self._optimization_worker,
+            self._cane_worker,
+        ):
             if worker is not None and worker.isRunning():
                 worker.cancel()
                 worker.wait(5000)

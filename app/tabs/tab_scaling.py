@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+from collections.abc import Sequence
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
@@ -1338,6 +1339,45 @@ class ScalingTab(QWidget):
         self._refresh_titles()
         self._apply_gating(int(state.nb_nested))
         self._recompute()
+
+    # -- cane drawing bridge -------------------------------------------------
+    def current_stack_for_draw(self) -> tuple[StackGeometry, int]:
+        """Return the current Stage-1 ``(StackGeometry, n_cap)``.
+
+        Uses the cached ``self._stack`` when populated; otherwise computes
+        it on demand from the live Cane and Stage-1 Stack fields.
+        """
+        n_cap = int(self.ncapSpinBox.value())
+        if self._stack is not None:
+            return self._stack, n_cap
+        return self._compute_stack(), n_cap
+
+    def apply_cane_draw_scaling(
+        self,
+        s_stack: float,
+        s_ie_st: float,
+        s_ce_st: Sequence[float],
+    ) -> None:
+        """Apply ODE-derived Stage-1 scaling factors from Cane Drawing."""
+        with self._guard():
+            self.stackParamEdit.setText(f"{float(s_stack):.6g}")
+            self.sieStEdit.setText(f"{float(s_ie_st):.6g}")
+            for i, val in enumerate(s_ce_st[:MAX_NESTED_RINGS]):
+                self.scestEdits[i].setText(f"{float(val):.6g}")
+        if self._stack is not None:
+            try:
+                self._stack = self._compute_stack()
+                self._stack_direction = "Cane Drawing → Stack"
+                self._stack_cane = self._read_cane()
+            except (ScalingError, TypeError, ValueError):
+                pass
+            self._render_cane_stack_table()
+        self._set_status(
+            f"Applied Cane Drawing scaling (S_stack = {float(s_stack):.4g}, "
+            f"S_ie,st = {float(s_ie_st):.4g}).",
+            True,
+        )
+        self.state_changed.emit()
 
     # -- persistence ------------------------------------------------------------
     def collect_state(self) -> dict:

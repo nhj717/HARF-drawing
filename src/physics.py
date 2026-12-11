@@ -265,12 +265,23 @@ class JacketModel:
         """Guarded RHS of the reduced jacket ODE (never raises)."""
         try:
             tau = float(y[0])
-            w = max(float(y[1]), self._w_floor)
+            w_raw = float(y[1])
             uJ = float(y[2])
             T = float(y[3])
+            if not (
+                math.isfinite(tau)
+                and math.isfinite(w_raw)
+                and math.isfinite(uJ)
+                and math.isfinite(T)
+            ):
+                return (_HUGE, _HUGE, _HUGE, _HUGE)
+            w = max(w_raw, self._w_floor)
             R2 = max(uJ / w, self._R2_floor)
             r2 = max((uJ - self.dJ0) / w, self._r2_floor)
-            return _jacket_derivatives(self, z, tau, w, R2, r2, T)
+            out = _jacket_derivatives(self, z, tau, w, R2, r2, T)
+            if not all(math.isfinite(v) and abs(v) <= _HUGE for v in out):
+                return (_HUGE, _HUGE, _HUGE, _HUGE)
+            return out
         except (ArithmeticError, ValueError):
             return (_HUGE, _HUGE, _HUGE, _HUGE)
 
@@ -350,14 +361,24 @@ class CapillaryModel:
         """Guarded RHS of the 1-state capillary ODE (never raises)."""
         try:
             yj = self.traj.state(min(float(z), self.z_max))
-            w = max(float(yj[1]), self._w_floor)
+            w_raw = float(yj[1])
             T = float(yj[3])
             uc = float(y[0])
+            if not (
+                math.isfinite(w_raw)
+                and math.isfinite(T)
+                and math.isfinite(uc)
+            ):
+                return (_HUGE,)
+            w = max(w_raw, self._w_floor)
             Rc2 = max(uc / w, self._Rc2_floor)
             rc2 = max((uc - self.dc0) / w, self._rc2_floor)
             mu = self.mats.viscosity(T)
             gam = self.mats.gamma(T)
-            return (_annulus_flux_rhs(self.dP, Rc2, rc2, mu, gam),)
+            val = _annulus_flux_rhs(self.dP, Rc2, rc2, mu, gam)
+            if not (math.isfinite(val) and abs(val) <= _HUGE):
+                return (_HUGE,)
+            return (val,)
         except (ArithmeticError, ValueError):
             return (_HUGE,)
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -12,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.theme import RED, SURFACE_LOWEST
+from app.theme import RED, SURFACE_LOWEST, TEXT_PRIMARY, mono_font_family
 from app.widgets.cross_section_canvas import CrossSectionCanvas
 from app.widgets.plot_canvas import (
     AXIAL_VIEWS,
@@ -25,10 +28,40 @@ from src.models import SimulationInputs, SimulationResult
 
 __all__ = [
     "AxialViewPanel",
+    "ValueReadout",
     "WorkerUiMixin",
     "export_results_dialog",
     "make_error_banner",
 ]
+
+
+class ValueReadout(QLabel):
+    """Compact monospaced value cell for post-run output panels."""
+
+    def __init__(self, unit: str = "", parent=None) -> None:
+        super().__init__("\u2014", parent)
+        self.unit = unit
+        self._value_text = "--"
+        self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-weight: 700; "
+            f"font-family: '{mono_font_family()}';"
+        )
+
+    def set_data(self, value: str, unit: str | None = None) -> None:
+        self._value_text = str(value)
+        if unit is not None:
+            self.unit = unit
+        self.setText(self._value_text)
+
+    def value_text(self) -> str:
+        """Current numeric readout text (``--`` before any run)."""
+        return self._value_text
+
+    def reset(self) -> None:
+        """Pre-run placeholder state."""
+        self._value_text = "--"
+        self.setText("\u2014")
 
 
 def make_error_banner() -> QLabel:
@@ -72,13 +105,24 @@ def export_results_dialog(
 class AxialViewPanel(QWidget):
     """Right-hand 12-view plot + scrubbed cross-section stack."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        views: Sequence[str] = AXIAL_VIEWS,
+        default_view: str = TEMPERATURE_VIEW,
+        cane_mode: bool = False,
+    ) -> None:
         super().__init__(parent)
+        self._cane_mode = bool(cane_mode)
         self.viewCombo = QComboBox()
-        self.viewCombo.addItems(AXIAL_VIEWS)
-        self.viewCombo.setCurrentText(TEMPERATURE_VIEW)
+        self.viewCombo.addItems(list(views))
+        if default_view in views:
+            self.viewCombo.setCurrentText(default_view)
         self.plotCanvas = PlotCanvas()
-        self.crossSection = CrossSectionCanvas()
+        self.crossSection = CrossSectionCanvas(
+            result_unit="mm" if self._cane_mode else "µm"
+        )
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.plotCanvas)  # index 0
         self.view_stack.addWidget(self.crossSection)  # index 1
@@ -107,7 +151,9 @@ class AxialViewPanel(QWidget):
             return
         self.view_stack.setCurrentIndex(0)
         if result is not None:
-            self.plotCanvas.draw_axial_view(result, view)
+            self.plotCanvas.draw_axial_view(
+                result, view, cane_mode=self._cane_mode
+            )
         elif last_inputs is not None and view.startswith("Temperature"):
             self.plotCanvas.plot_initial_furnace_temperature(
                 last_inputs.L,

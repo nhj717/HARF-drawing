@@ -228,6 +228,7 @@ class StackGeometry:
     OD_stack: float
     d_st: tuple[float, ...]
     t_st: tuple[float, ...]
+    n_cap: int = 6
 
     @property
     def Delta_st(self) -> tuple[float, ...]:
@@ -854,6 +855,7 @@ def cane_to_stack(
         OD_stack=S_stack_val * _safe_sqrt(radicand),
         d_st=d_st,
         t_st=t_st,
+        n_cap=cane.n_cap,
     )
 
 
@@ -892,7 +894,7 @@ def stack_to_cane(
         D_core_c=zeta_c - 2.0 * Delta_c[0],
         d_c=d_c,
         t_c=t_c,
-        n_cap=6,
+        n_cap=stack.n_cap,
     )
 
 

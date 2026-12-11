@@ -1,1 +1,1 @@
-"""The five workstation tabs."""
+"""The seven workstation tabs."""

@@ -25,9 +25,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.theme import TEXT_MUTED, TEXT_PRIMARY, mono_font_family
+from app.theme import TEXT_MUTED
 from app.widgets.axial_view_panel import (
     AxialViewPanel,
+    ValueReadout,
     WorkerUiMixin,
     export_results_dialog,
     make_error_banner,
@@ -53,40 +54,6 @@ from src.models import (
 )
 
 __all__ = ["DirectTab"]
-
-
-class _ValueReadout(QLabel):
-    """Compact monospaced value cell of the final-outputs table.
-
-    Mirrors the lightweight ``set_data`` / ``value_text`` / ``reset``
-    accessors of :class:`~app.theme.KpiCard` so callers and tests stay
-    ergonomic, without the wide neon-card chrome.
-    """
-
-    def __init__(self, unit: str = "", parent=None) -> None:
-        super().__init__("\u2014", parent)
-        self.unit = unit
-        self._value_text = "--"
-        self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.setStyleSheet(
-            f"color: {TEXT_PRIMARY}; font-weight: 700; "
-            f"font-family: '{mono_font_family()}';"
-        )
-
-    def set_data(self, value: str, unit: str | None = None) -> None:
-        self._value_text = str(value)
-        if unit is not None:
-            self.unit = unit
-        self.setText(self._value_text)
-
-    def value_text(self) -> str:
-        """Current numeric readout text (``--`` before any run)."""
-        return self._value_text
-
-    def reset(self) -> None:
-        """Pre-run placeholder state."""
-        self._value_text = "--"
-        self.setText("\u2014")
 
 
 class DirectTab(WorkerUiMixin, QWidget):
@@ -215,13 +182,13 @@ class DirectTab(WorkerUiMixin, QWidget):
         no horizontal sprawl, no scrolling required at 1280x800.
         """
         box = QGroupBox("Final fiber outputs")
-        self.kpiVf = _ValueReadout("m/min")
-        self.kpiDf = _ValueReadout("um")
-        self.kpiDfBore = _ValueReadout("um")
-        self.kpiDcore = _ValueReadout("um")
-        self.kpiDcf = _ValueReadout("um")
-        self.kpiDcfBore = _ValueReadout("um")
-        self.kpiTf = _ValueReadout("um")
+        self.kpiVf = ValueReadout("m/min")
+        self.kpiDf = ValueReadout("um")
+        self.kpiDfBore = ValueReadout("um")
+        self.kpiDcore = ValueReadout("um")
+        self.kpiDcf = ValueReadout("um")
+        self.kpiDcfBore = ValueReadout("um")
+        self.kpiTf = ValueReadout("um")
         self.finalContactBadge = RatioBadge(
             "Rcf1 / Rcontact",
             "Final ring-1 outer radius over the packing contact radius "

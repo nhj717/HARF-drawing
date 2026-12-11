@@ -131,8 +131,11 @@ def compute_capillary_centers(
 class CrossSectionCanvas(DeferredMplMixin, QWidget):
     """Slider-scrubbed fiber cross-section view (neon schematic)."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, parent: QWidget | None = None, *, result_unit: str = "µm"
+    ) -> None:
         super().__init__(parent)
+        self._result_unit = "mm" if result_unit == "mm" else "µm"
         self._result: SimulationResult | None = None
         self._result_ref: SimulationResult | None = None
         self._index = 0
@@ -738,7 +741,7 @@ class CrossSectionCanvas(DeferredMplMixin, QWidget):
             self._draw_empty()
             return
         # Memoized render signature: unchanged (result, index) -> no-op.
-        key = (id(self._result_ref), self._index)
+        key = (id(self._result_ref), self._index, self._result_unit)
         if key == self._last_state_key:
             self._finish_render()
             return
@@ -748,10 +751,11 @@ class CrossSectionCanvas(DeferredMplMixin, QWidget):
         self.z_label.setText(f"z = {z_mm:.2f} mm")
         self._clear_axes()
 
-        R = float(result.R[idx]) * 1e6
-        r = float(result.r[idx]) * 1e6
-        rings_o = [float(a[idx]) * 1e6 for a in result.Rc]
-        rings_i = [float(a[idx]) * 1e6 for a in result.rc]
+        scale = 1e3 if self._result_unit == "mm" else 1e6
+        R = float(result.R[idx]) * scale
+        r = float(result.r[idx]) * scale
+        rings_o = [float(a[idx]) * scale for a in result.Rc]
+        rings_i = [float(a[idx]) * scale for a in result.rc]
         n_cap = int(result.inputs.n_capillaries)
 
         # Jacket annulus: neon cyan ring between r and R.
@@ -782,6 +786,6 @@ class CrossSectionCanvas(DeferredMplMixin, QWidget):
             fontweight="bold",
             pad=8,
         )
-        # The scrubbed view renders radii in micrometres.
-        self._style_axes("µm")
+        # The scrubbed view renders radii in the configured display unit.
+        self._style_axes(self._result_unit)
         self._finish_render()

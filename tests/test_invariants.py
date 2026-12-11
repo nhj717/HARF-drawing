@@ -18,6 +18,7 @@ from src.materials import MaterialSet
 from src.models import (
     DEFAULT_D0_MM,
     DEFAULT_DC0_MM,
+    CaneDrawInputs,
     InputError,
     RingSpec,
     SimulationInputs,
@@ -27,9 +28,13 @@ from src.models import (
     default_optimization_inputs,
     default_ring_specs,
     default_simulation_inputs,
+    grams_to_newtons,
+    mm_per_min_to_m_per_s,
     r_contact_radius,
 )
 from src.physics import JacketModel, solve_jacket
+from src.scaling import cane_to_stack, get_scaling_presets
+from src.solvers import run_cane_draw
 
 # --------------------------------------------------------------------------
 # Toolchain / package
@@ -287,3 +292,36 @@ def test_scaling_presets_forward_invariants() -> None:
     res = compute_forward_scaling(legacy.cane, legacy.jacket, legacy.factors)
     assert res.feasibility.cane_wall_positive is False
     assert not res.feasibility.all_ok
+
+
+def test_cane_draw_zero_surface_tension_analytical_limit() -> None:
+    """Closed-form analytical limit: gamma -> 0+, P=0 -> S_ie_st = S_ce_st = 1."""
+    preset = get_scaling_presets()[1]
+    stack = cane_to_stack(
+        preset.cane,
+        S_ie_st=1.0,
+        S_ce_st=(1.0,) * len(preset.cane.d_c),
+        S_stack=5.0,
+    )
+    rings = tuple(
+        RingSpec(Rc0=D / 2.0, rc0=d / 2.0, gamma_expr="1e-12")
+        for D, d in zip(stack.Delta_st, stack.d_st, strict=True)
+    )
+    inp = SimulationInputs(
+        r0=stack.ID_stack / 2.0,
+        R0=stack.OD_stack / 2.0,
+        rings=rings,
+        n_capillaries=stack.n_cap,
+        w0=mm_per_min_to_m_per_s(4.0),
+        tension=grams_to_newtons(84.0),
+        Pcore=0.0,
+        Pcap=(0.0,) * len(rings),
+        gamma_expr="1e-12",
+    )
+    res = run_cane_draw(inp, CaneDrawInputs(S_stack_target=5.0))
+    assert res.ok
+    assert np.isclose(res.S_stack, 5.0, rtol=1e-6)
+    assert np.isclose(res.S_ie_st, 1.0, rtol=1e-6)
+    assert all(np.isclose(s, 1.0, rtol=1e-6) for s in res.S_ce_st)
+    assert np.isclose(res.OD_c, stack.OD_stack / 5.0, rtol=1e-6)
+    assert np.isclose(res.ID_c, stack.ID_stack / 5.0, rtol=1e-6)

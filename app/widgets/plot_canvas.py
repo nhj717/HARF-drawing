@@ -34,11 +34,20 @@ from app.theme import (
 )
 from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from src.expressions import CompiledExpression, ExpressionError
-from src.models import SimulationResult
+from src.models import (
+    CaneSweepResult,
+    SimulationResult,
+    newtons_to_grams,
+)
+from src.solvers import compute_cane_scaling_profiles
 
 __all__ = [
     "AXIAL_VIEWS",
+    "CANE_AXIAL_VIEWS",
+    "CANE_SWEEP_VIEWS",
+    "SCALING_FACTORS_VIEW",
     "SCHEMATIC_VIEW",
+    "S_STACK_VIEW",
     "TEMPERATURE_VIEW",
     "TENSION_VIEW",
     "PlotCanvas",
@@ -47,6 +56,8 @@ __all__ = [
 SCHEMATIC_VIEW = "Schematic (cross-section)"
 TEMPERATURE_VIEW = "Temperature (°C)"
 TENSION_VIEW = "Draw tension (g)"
+SCALING_FACTORS_VIEW = "Scaling factors S_ie,st & S_ce,st"
+S_STACK_VIEW = "Draw-down ratio S_stack(z)"
 
 AXIAL_VIEWS: tuple[str, ...] = (
     "Velocity V (m/min)",
@@ -61,6 +72,29 @@ AXIAL_VIEWS: tuple[str, ...] = (
     TENSION_VIEW,
     "Rc1 / Rcontact",
     SCHEMATIC_VIEW,
+)
+
+CANE_AXIAL_VIEWS: tuple[str, ...] = (
+    SCALING_FACTORS_VIEW,
+    S_STACK_VIEW,
+    "Velocity V (m/min)",
+    "Stack/Cane OD (mm)",
+    "Stack/Cane ID (mm)",
+    "Capillary outer Dc (mm)",
+    "Capillary bore dc (mm)",
+    "Capillary wall t (mm)",
+    "Core diameter Dcore (mm)",
+    "dc / Dc",
+    TEMPERATURE_VIEW,
+    TENSION_VIEW,
+    "Rc1 / Rcontact",
+    SCHEMATIC_VIEW,
+)
+
+CANE_SWEEP_VIEWS: tuple[str, ...] = (
+    "Scaling factors (S_ie,st, S_ce,st)",
+    "Solved Tmax (°C)",
+    "Cane diameters (mm)",
 )
 
 _PROPERTY_YLABELS = {
@@ -112,6 +146,7 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         )
         self._last_plot_key: tuple | None = None
         self._last_result: SimulationResult | None = None
+        self._last_sweep: CaneSweepResult | None = None
         self._dirty_draw = False
         self.clear("No data yet — run a computation.")
 
@@ -374,12 +409,18 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         return True
 
     # -- axial draw views -------------------------------------------------
-    def draw_axial_view(self, result: SimulationResult | None, view: str) -> None:
-        """Render one of the 11 axial views of a simulation result."""
+    def draw_axial_view(
+        self,
+        result: SimulationResult | None,
+        view: str,
+        *,
+        cane_mode: bool = False,
+    ) -> None:
+        """Render one of the axial views of a simulation result."""
         if result is None:
             self.clear("No data yet — run a computation.")
             return
-        key = ("axial", id(result), view)
+        key = ("axial", id(result), view, bool(cane_mode))
         if self._last_plot_key == key:
             self._finish_render()
             return
@@ -400,7 +441,31 @@ class PlotCanvas(DeferredMplMixin, QWidget):
             arr = np.asarray(arrays[index], dtype=float)
             return arr if len(arr) == len(z_mm) else None
 
-        if view.startswith("Velocity"):
+        if view == SCALING_FACTORS_VIEW:
+            _s_stack, s_ie, s_ce = compute_cane_scaling_profiles(result)
+            curves = [(s_ie, "S_ie,st(z)")]
+            styles = [dict(CURVE_JACKET)]
+            for i, arr in enumerate(s_ce):
+                curves.append((arr, f"S_ce,st,{i + 1}(z)"))
+                styles.append(dict(CURVE_CAPS[i % 3]))
+            ok = self.plot_curves(
+                z_mm, curves, "z (mm)", "Scaling factor (dimensionless)",
+                title=view, styles=styles, finalize=False,
+            )
+            if not ok:
+                return
+            self.ax.axhline(
+                1.0, color="#64748b", linestyle="--", lw=1.0, alpha=0.8,
+                label="Pure geometric (1.0)",
+            )
+        elif view == S_STACK_VIEW:
+            s_stack, _s_ie, _s_ce = compute_cane_scaling_profiles(result)
+            self.plot_curves(
+                z_mm, [(s_stack, "S_stack(z)")], "z (mm)",
+                "Draw-down ratio S_stack", title=view,
+                styles=[dict(CURVE_JACKET)], finalize=False,
+            )
+        elif view.startswith("Velocity"):
             self.plot_curves(
                 z_mm, [(result.w * 60.0, "w(z)")],
                 "z (mm)", "w (m/min)", title=view,
@@ -411,9 +476,19 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 z_mm, [(2.0 * result.R * 1e3, "D(z)")], "z (mm)", "D (mm)",
                 title=view, styles=[dict(CURVE_JACKET)], finalize=False,
             )
+        elif view.startswith("Stack/Cane OD"):
+            self.plot_curves(
+                z_mm, [(2.0 * result.R * 1e3, "OD(z)")], "z (mm)", "OD (mm)",
+                title=view, styles=[dict(CURVE_JACKET)], finalize=False,
+            )
         elif view.startswith("Jacket bore"):
             self.plot_curves(
                 z_mm, [(2.0 * result.r * 1e3, "d(z)")], "z (mm)", "d (mm)",
+                title=view, styles=[dict(CURVE_JACKET)], finalize=False,
+            )
+        elif view.startswith("Stack/Cane ID"):
+            self.plot_curves(
+                z_mm, [(2.0 * result.r * 1e3, "ID(z)")], "z (mm)", "ID (mm)",
                 title=view, styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("Capillary 1 outer"):
@@ -424,6 +499,19 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 "z (mm)", "Dc1 (um)", title=view,
                 styles=[dict(CURVE_CAPS[0])], finalize=False,
             )
+        elif view.startswith("Capillary outer Dc"):
+            curves = []
+            styles = []
+            for i in range(len(result.Rc)):
+                ro = _has("Rc", i)
+                if ro is not None:
+                    curves.append((2.0 * ro * 1e3, f"Dc{i + 1}(z)"))
+                    styles.append(dict(CURVE_CAPS[i % 3]))
+            if not self.plot_curves(
+                z_mm, curves, "z (mm)", "Dc (mm)", title=view,
+                styles=styles, finalize=False,
+            ):
+                return
         elif view.startswith("Capillary 1 bore"):
             rc = _has("rc")
             self.plot_curves(
@@ -432,6 +520,32 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 "z (mm)", "dc1 (um)", title=view,
                 styles=[dict(CURVE_CAPS[0])], finalize=False,
             )
+        elif view.startswith("Capillary bore dc"):
+            curves = []
+            styles = []
+            for i in range(len(result.rc)):
+                ri = _has("rc", i)
+                if ri is not None:
+                    curves.append((2.0 * ri * 1e3, f"dc{i + 1}(z)"))
+                    styles.append(dict(CURVE_CAPS[i % 3]))
+            if not self.plot_curves(
+                z_mm, curves, "z (mm)", "dc (mm)", title=view,
+                styles=styles, finalize=False,
+            ):
+                return
+        elif view.startswith("Capillary wall t (mm)"):
+            curves = []
+            styles = []
+            for i in range(len(result.Rc)):
+                ro, ri = _has("Rc", i), _has("rc", i)
+                if ro is not None and ri is not None:
+                    curves.append(((ro - ri) * 1e3, f"t{i + 1}(z)"))
+                    styles.append(dict(CURVE_CAPS[i % 3]))
+            if not self.plot_curves(
+                z_mm, curves, "z (mm)", "wall t (mm)", title=view,
+                styles=styles, finalize=False,
+            ):
+                return
         elif view.startswith("Capillary wall"):
             rc_o, rc_i = _has("Rc"), _has("rc")
             curves = []
@@ -447,6 +561,12 @@ class PlotCanvas(DeferredMplMixin, QWidget):
             self.plot_curves(
                 z_mm, curves, "z (mm)", "wall t (um)", title=view,
                 styles=styles, finalize=False,
+            )
+        elif view.startswith("Core diameter Dcore (mm)"):
+            self.plot_curves(
+                z_mm, [(result.D_core * 1e3, "Dcore(z)")],
+                "z (mm)", "Dcore (mm)", title=view,
+                styles=[dict(CURVE_JACKET)], finalize=False,
             )
         elif view.startswith("Core diameter"):
             self.plot_curves(
@@ -501,7 +621,7 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         else:  # pragma: no cover - unknown view
             self.clear(f"Unknown view: {view}")
             return
-        self._add_end_value_legend(result)
+        self._add_end_value_legend(result, cane_mode=cane_mode)
         if partial:
             self.ax.axvline(
                 result.z_end * 1e3, color="#ff5252", linestyle="--",
@@ -511,32 +631,208 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         self._apply_theme()
         self._commit_render(key)
 
-    def _add_end_value_legend(self, result: SimulationResult) -> None:
-        """Append MATLAB-style end-value legend entries (Vf, Df, ...)."""
+    def _add_end_value_legend(
+        self, result: SimulationResult, *, cane_mode: bool = False
+    ) -> None:
+        """Append MATLAB-style end-value legend entries (Vf, Df / OD_c...)."""
         if result is None or len(result.z) == 0:
             return
         g = float(getattr(result.inputs, "g", 9.81))
-        labels = [
-            f"Vf = {result.w[-1] * 60.0:.2f} m/min",
-            f"Df = {2.0 * result.R[-1] * 1e6:.2f} µm",
-            f"df = {2.0 * result.r[-1] * 1e6:.2f} µm",
-        ]
-        if result.Rc and len(result.Rc[0]):
-            labels.append(
-                f"Dcf1 = {2.0 * result.Rc[0][-1] * 1e6:.2f} µm"
-            )
-        if (
-            result.Rc and result.rc
-            and len(result.Rc[0]) and len(result.rc[0])
-        ):
-            labels.append(
-                f"tf1 = "
-                f"{(result.Rc[0][-1] - result.rc[0][-1]) * 1e6:.2f} µm"
-            )
-        if len(result.tau):
-            labels.append(f"tau_f = {result.tau[-1] / g * 1000.0:.2f} g")
+        if cane_mode:
+            s_st, s_ie, s_ce = compute_cane_scaling_profiles(result)
+            labels = [
+                f"Vf = {result.w[-1] * 60.0:.2f} m/min",
+                f"OD_c = {2.0 * result.R[-1] * 1e3:.3f} mm",
+                f"ID_c = {2.0 * result.r[-1] * 1e3:.3f} mm",
+            ]
+            if result.Rc and len(result.Rc[0]):
+                labels.append(f"Dc1 = {2.0 * result.Rc[0][-1] * 1e3:.3f} mm")
+            if result.Rc and result.rc and len(result.Rc[0]) and len(result.rc[0]):
+                t1_mm = (result.Rc[0][-1] - result.rc[0][-1]) * 1e3
+                labels.append(f"t1 = {t1_mm:.4f} mm")
+            if len(result.tau):
+                labels.append(f"tau_f = {result.tau[-1] / g * 1000.0:.2f} g")
+            labels.append(f"S_stack = {s_st[-1]:.3f}")
+            labels.append(f"S_ie,st = {s_ie[-1]:.4f}")
+            if s_ce:
+                labels.append(f"S_ce,st,1 = {s_ce[0][-1]:.4f}")
+        else:
+            labels = [
+                f"Vf = {result.w[-1] * 60.0:.2f} m/min",
+                f"Df = {2.0 * result.R[-1] * 1e6:.2f} µm",
+                f"df = {2.0 * result.r[-1] * 1e6:.2f} µm",
+            ]
+            if result.Rc and len(result.Rc[0]):
+                labels.append(
+                    f"Dcf1 = {2.0 * result.Rc[0][-1] * 1e6:.2f} µm"
+                )
+            if (
+                result.Rc and result.rc
+                and len(result.Rc[0]) and len(result.rc[0])
+            ):
+                labels.append(
+                    f"tf1 = "
+                    f"{(result.Rc[0][-1] - result.rc[0][-1]) * 1e6:.2f} µm"
+                )
+            if len(result.tau):
+                labels.append(f"tau_f = {result.tau[-1] / g * 1000.0:.2f} g")
         for text in labels:
             self.ax.plot([], [], lw=0.0, label=text)
+
+    # -- cane sweep & structure comparison plots --------------------------
+    def plot_cane_sweep(
+        self, sweep: CaneSweepResult | None, view: str
+    ) -> None:
+        """Render 1D ambient-pressure cane-draw parameter sweep curves."""
+        if sweep is None or len(sweep.values) == 0:
+            self.clear("No sweep data yet — run a parameter sweep.")
+            return
+        g = 9.81
+        for run in sweep.runs:
+            if run.result is not None:
+                g = float(getattr(run.result.inputs, "g", 9.81))
+                break
+        if sweep.parameter == "tension":
+            x = np.asarray(newtons_to_grams(sweep.values, g=g), dtype=float)
+            xlabel = "Draw tension (g)"
+        else:
+            x = np.asarray(sweep.values, dtype=float)
+            xlabel = "Target S_stack"
+
+        if view.startswith("Scaling factors"):
+            curves = [(sweep.S_ie_st, "S_ie,st")]
+            styles = [{**CURVE_JACKET, "marker": "o", "markersize": 4}]
+            for i, arr in enumerate(sweep.S_ce_st):
+                curves.append((arr, f"S_ce,st,{i + 1}"))
+                styles.append(
+                    {**CURVE_CAPS[i % 3], "marker": "s", "markersize": 4}
+                )
+            if not any(np.isfinite(c[0]).any() for c in curves):
+                self.clear("No converged sweep points to plot.")
+                return
+            if not self.plot_curves(
+                x, curves, xlabel, "Emergent scaling factor",
+                title=f"Cane scaling vs. {xlabel}",
+                styles=styles, finalize=False,
+            ):
+                return
+            self.ax.axhline(
+                1.0, color="#64748b", linestyle="--", lw=1.0, alpha=0.8,
+                label="Pure geometric (1.0)",
+            )
+            self.ax.legend(fontsize=8)
+            self._apply_theme()
+            self._last_sweep = sweep
+            self._commit_render(("sweep", id(sweep), view))
+        elif view.startswith("Solved Tmax"):
+            if not np.isfinite(sweep.Tmax_C).any():
+                self.clear("No converged sweep points to plot.")
+                return
+            self.plot_curves(
+                x, [(sweep.Tmax_C, "Tmax* (°C)")], xlabel, "Tmax* (°C)",
+                title=f"Required Tmax vs. {xlabel}",
+                styles=[{**CURVE_JACKET, "marker": "o", "markersize": 4}],
+            )
+        else:
+            id_c = np.array(
+                [r.ID_c * 1e3 if r.ok else np.nan for r in sweep.runs],
+                dtype=float,
+            )
+            dc1 = np.array(
+                [
+                    r.d_c[0] * 1e3 if (r.ok and r.d_c) else np.nan
+                    for r in sweep.runs
+                ],
+                dtype=float,
+            )
+            od_c = np.asarray(sweep.OD_c, dtype=float) * 1e3
+            curves = [
+                (od_c, "OD_c (mm)"),
+                (id_c, "ID_c (mm)"),
+                (dc1, "d_c,1 (mm)"),
+            ]
+            if not any(np.isfinite(c[0]).any() for c in curves):
+                self.clear("No converged sweep points to plot.")
+                return
+            self.plot_curves(
+                x, curves, xlabel, "Cane diameter (mm)",
+                title=f"Predicted cane diameters vs. {xlabel}",
+                styles=[
+                    {**CURVE_JACKET, "marker": "o", "markersize": 4},
+                    {**CURVE_CAPS[1], "marker": "^", "markersize": 4},
+                    {**CURVE_CAPS[0], "marker": "s", "markersize": 4},
+                ],
+            )
+
+    def plot_cane_comparison(self, rows: list[dict]) -> None:
+        """Render multi-structure scaling comparison across saved snapshots."""
+        if not rows:
+            self.clear(
+                "No structures added yet — solve a draw and click "
+                "'Add to comparison'."
+            )
+            return
+        sig = tuple(
+            (
+                str(r.get("label", "")),
+                r.get("S_ie_st"),
+                tuple(r.get("S_ce_st", ())),
+            )
+            for r in rows
+        )
+        key = ("cane_compare", sig)
+        if self._last_plot_key == key:
+            self._finish_render()
+            return
+        x = np.arange(len(rows), dtype=float)
+        labels = [str(r.get("label", f"#{i + 1}")) for i, r in enumerate(rows)]
+        s_ie = np.array(
+            [float(r.get("S_ie_st", np.nan)) for r in rows], dtype=float
+        )
+        curves: list[tuple[np.ndarray, str]] = [(s_ie, "S_ie,st")]
+        styles: list[dict] = [
+            {
+                **CURVE_JACKET,
+                "marker": "o",
+                "markersize": 6,
+                "linewidth": 1.8,
+            }
+        ]
+        for idx in range(3):
+            vals = np.array(
+                [
+                    float(r["S_ce_st"][idx])
+                    if idx < len(r.get("S_ce_st", ()))
+                    else np.nan
+                    for r in rows
+                ],
+                dtype=float,
+            )
+            if np.isfinite(vals).any():
+                curves.append((vals, f"S_ce,st,{idx + 1}"))
+                styles.append(
+                    {
+                        **CURVE_CAPS[idx % 3],
+                        "marker": "s",
+                        "markersize": 5,
+                        "linewidth": 1.8,
+                    }
+                )
+        self.plot_curves(
+            x, curves, "Structure snapshot", "Emergent scaling factor",
+            title="Structure-to-structure scaling drift",
+            styles=styles, finalize=False,
+        )
+        self.ax.axhline(
+            1.0, color="#64748b", linestyle="--", lw=1.0, alpha=0.8,
+            label="Pure geometric (1.0)",
+        )
+        self.ax.set_xticks(x)
+        self.ax.set_xticklabels(labels, rotation=12, ha="right")
+        self.ax.set_xlim(-0.4, max(len(rows) - 0.6, 0.4))
+        self.ax.legend(fontsize=8)
+        self._apply_theme()
+        self._commit_render(key)
 
     def has_finite_data(self) -> bool:
         """True when the axes hold at least one line with finite points."""
