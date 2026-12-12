@@ -5,7 +5,7 @@
 ;
 ;     ISCC.exe packaging\windows\installer.iss
 ;
-; The version defaults to 0.2.1 and can be overridden on the command
+; The version defaults to 1.0.0 and can be overridden on the command
 ; line, e.g.:
 ;
 ;     ISCC.exe /DMyAppVersion=1.2.3 packaging\windows\installer.iss
@@ -13,7 +13,7 @@
 ; Output: artifacts\HARF-Drawing-Setup-<version>-win64.exe
 
 #ifndef MyAppVersion
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "1.0.0"
 #endif
 
 #define MyAppName "HARF-Drawing"
