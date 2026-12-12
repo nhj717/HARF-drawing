@@ -40,7 +40,6 @@ from app.widgets.no_wheel import install_no_wheel_filter
 from app.widgets.plot_canvas import PlotCanvas
 from app.workers import (
     CaneDrawWorker,
-    CaneSweepWorker,
     OptimizationWorker,
     SimulationWorker,
 )
@@ -133,7 +132,7 @@ class MainWindow(QMainWindow):
 
         self._direct_worker: SimulationWorker | None = None
         self._optimization_worker: OptimizationWorker | None = None
-        self._cane_worker: CaneDrawWorker | CaneSweepWorker | None = None
+        self._cane_worker: CaneDrawWorker | None = None
         self._update_dialog: UpdateDialog | None = None
         # Last successfully built inputs (skips no-op cross-tab refreshes).
         self._last_cross_tab_inputs: SimulationInputs | None = None
@@ -277,7 +276,6 @@ class MainWindow(QMainWindow):
         self.scaling_tab.pull_requested.connect(self._on_scaling_pull)
         self.scaling_tab.push_requested.connect(self._on_scaling_push)
         self.cane_drawing_tab.run_requested.connect(self.run_cane_draw)
-        self.cane_drawing_tab.sweep_requested.connect(self.run_cane_sweep)
         self.cane_drawing_tab.pull_stack_requested.connect(
             self._on_cane_pull_stack
         )
@@ -425,19 +423,6 @@ class MainWindow(QMainWindow):
         self._cane_worker = CaneDrawWorker(inputs, cane_cfg, parent=self)
         self.cane_drawing_tab.attach_draw_worker(self._cane_worker)
         self.statusBar().showMessage("Solving cane draw Tmax...")
-        self._autosave()
-
-    def run_cane_sweep(self) -> None:
-        if self._cane_worker is not None and self._cane_worker.isRunning():
-            self.statusBar().showMessage("A cane drawing job is already running.")
-            return
-        inputs, cane_cfg = self.build_cane_inputs()
-        sweep_cfg = self.cane_drawing_tab.to_sweep_inputs()
-        self._cane_worker = CaneSweepWorker(
-            inputs, cane_cfg, sweep_cfg, parent=self
-        )
-        self.cane_drawing_tab.attach_sweep_worker(self._cane_worker)
-        self.statusBar().showMessage("Running cane drawing sweep...")
         self._autosave()
 
     def _on_cane_pull_stack(self) -> None:

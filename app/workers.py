@@ -35,21 +35,18 @@ from app.updater import (
 )
 from src.models import (
     CaneDrawInputs,
-    CaneSweepInputs,
     OptimizationInputs,
     SimulationInputs,
 )
 from src.solvers import (
     DEFAULT_DZ,
     run_cane_draw,
-    run_cane_sweep,
     run_direct_simulation,
     run_optimization,
 )
 
 __all__ = [
     "CaneDrawWorker",
-    "CaneSweepWorker",
     "OptimizationWorker",
     "SimulationWorker",
     "UpdateCheckWorker",
@@ -175,37 +172,6 @@ class CaneDrawWorker(_SolverWorker):
         return run_cane_draw(
             self._inputs,
             self._cane_cfg,
-            dz=self._dz,
-            cancel_event=self._cancel_event,
-            progress=lambda msg, frac: self.progress.emit(msg, frac),
-        )
-
-
-class CaneSweepWorker(_SolverWorker):
-    """Runs a 1D ambient-pressure cane drawing sweep off the GUI thread."""
-
-    _start_message = "Running cane drawing sweep..."
-    _error_prefix = "Unexpected cane sweep error"
-
-    def __init__(
-        self,
-        inputs: SimulationInputs,
-        cane_cfg: CaneDrawInputs,
-        sweep_cfg: CaneSweepInputs,
-        dz: float = DEFAULT_DZ,
-        parent=None,
-    ) -> None:
-        super().__init__(parent)
-        self._inputs = inputs
-        self._cane_cfg = cane_cfg
-        self._sweep_cfg = sweep_cfg
-        self._dz = dz
-
-    def _run_solver(self):
-        return run_cane_sweep(
-            self._inputs,
-            self._cane_cfg,
-            self._sweep_cfg,
             dz=self._dz,
             cancel_event=self._cancel_event,
             progress=lambda msg, frac: self.progress.emit(msg, frac),

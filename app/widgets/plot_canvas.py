@@ -34,17 +34,12 @@ from app.theme import (
 )
 from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from src.expressions import CompiledExpression, ExpressionError
-from src.models import (
-    CaneSweepResult,
-    SimulationResult,
-    newtons_to_grams,
-)
+from src.models import SimulationResult
 from src.solvers import compute_cane_scaling_profiles
 
 __all__ = [
     "AXIAL_VIEWS",
     "CANE_AXIAL_VIEWS",
-    "CANE_SWEEP_VIEWS",
     "SCALING_FACTORS_VIEW",
     "SCHEMATIC_VIEW",
     "S_STACK_VIEW",
@@ -89,12 +84,6 @@ CANE_AXIAL_VIEWS: tuple[str, ...] = (
     TENSION_VIEW,
     "Rc1 / Rcontact",
     SCHEMATIC_VIEW,
-)
-
-CANE_SWEEP_VIEWS: tuple[str, ...] = (
-    "Scaling factors (S_ie,st, S_ce,st)",
-    "Solved Tmax (°C)",
-    "Cane diameters (mm)",
 )
 
 _PROPERTY_YLABELS = {
@@ -146,7 +135,6 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         )
         self._last_plot_key: tuple | None = None
         self._last_result: SimulationResult | None = None
-        self._last_sweep: CaneSweepResult | None = None
         self._dirty_draw = False
         self.clear("No data yet — run a computation.")
 
@@ -678,161 +666,6 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 labels.append(f"tau_f = {result.tau[-1] / g * 1000.0:.2f} g")
         for text in labels:
             self.ax.plot([], [], lw=0.0, label=text)
-
-    # -- cane sweep & structure comparison plots --------------------------
-    def plot_cane_sweep(
-        self, sweep: CaneSweepResult | None, view: str
-    ) -> None:
-        """Render 1D ambient-pressure cane-draw parameter sweep curves."""
-        if sweep is None or len(sweep.values) == 0:
-            self.clear("No sweep data yet — run a parameter sweep.")
-            return
-        g = 9.81
-        for run in sweep.runs:
-            if run.result is not None:
-                g = float(getattr(run.result.inputs, "g", 9.81))
-                break
-        if sweep.parameter == "tension":
-            x = np.asarray(newtons_to_grams(sweep.values, g=g), dtype=float)
-            xlabel = "Draw tension (g)"
-        else:
-            x = np.asarray(sweep.values, dtype=float)
-            xlabel = "Target S_stack"
-
-        if view.startswith("Scaling factors"):
-            curves = [(sweep.S_ie_st, "S_ie,st")]
-            styles = [{**CURVE_JACKET, "marker": "o", "markersize": 4}]
-            for i, arr in enumerate(sweep.S_ce_st):
-                curves.append((arr, f"S_ce,st,{i + 1}"))
-                styles.append(
-                    {**CURVE_CAPS[i % 3], "marker": "s", "markersize": 4}
-                )
-            if not any(np.isfinite(c[0]).any() for c in curves):
-                self.clear("No converged sweep points to plot.")
-                return
-            if not self.plot_curves(
-                x, curves, xlabel, "Emergent scaling factor",
-                title=f"Cane scaling vs. {xlabel}",
-                styles=styles, finalize=False,
-            ):
-                return
-            self.ax.axhline(
-                1.0, color="#64748b", linestyle="--", lw=1.0, alpha=0.8,
-                label="Pure geometric (1.0)",
-            )
-            self.ax.legend(fontsize=8)
-            self._apply_theme()
-            self._last_sweep = sweep
-            self._commit_render(("sweep", id(sweep), view))
-        elif view.startswith("Solved Tmax"):
-            if not np.isfinite(sweep.Tmax_C).any():
-                self.clear("No converged sweep points to plot.")
-                return
-            self.plot_curves(
-                x, [(sweep.Tmax_C, "Tmax* (°C)")], xlabel, "Tmax* (°C)",
-                title=f"Required Tmax vs. {xlabel}",
-                styles=[{**CURVE_JACKET, "marker": "o", "markersize": 4}],
-            )
-        else:
-            id_c = np.array(
-                [r.ID_c * 1e3 if r.ok else np.nan for r in sweep.runs],
-                dtype=float,
-            )
-            dc1 = np.array(
-                [
-                    r.d_c[0] * 1e3 if (r.ok and r.d_c) else np.nan
-                    for r in sweep.runs
-                ],
-                dtype=float,
-            )
-            od_c = np.asarray(sweep.OD_c, dtype=float) * 1e3
-            curves = [
-                (od_c, "OD_c (mm)"),
-                (id_c, "ID_c (mm)"),
-                (dc1, "d_c,1 (mm)"),
-            ]
-            if not any(np.isfinite(c[0]).any() for c in curves):
-                self.clear("No converged sweep points to plot.")
-                return
-            self.plot_curves(
-                x, curves, xlabel, "Cane diameter (mm)",
-                title=f"Predicted cane diameters vs. {xlabel}",
-                styles=[
-                    {**CURVE_JACKET, "marker": "o", "markersize": 4},
-                    {**CURVE_CAPS[1], "marker": "^", "markersize": 4},
-                    {**CURVE_CAPS[0], "marker": "s", "markersize": 4},
-                ],
-            )
-
-    def plot_cane_comparison(self, rows: list[dict]) -> None:
-        """Render multi-structure scaling comparison across saved snapshots."""
-        if not rows:
-            self.clear(
-                "No structures added yet — solve a draw and click "
-                "'Add to comparison'."
-            )
-            return
-        sig = tuple(
-            (
-                str(r.get("label", "")),
-                r.get("S_ie_st"),
-                tuple(r.get("S_ce_st", ())),
-            )
-            for r in rows
-        )
-        key = ("cane_compare", sig)
-        if self._last_plot_key == key:
-            self._finish_render()
-            return
-        x = np.arange(len(rows), dtype=float)
-        labels = [str(r.get("label", f"#{i + 1}")) for i, r in enumerate(rows)]
-        s_ie = np.array(
-            [float(r.get("S_ie_st", np.nan)) for r in rows], dtype=float
-        )
-        curves: list[tuple[np.ndarray, str]] = [(s_ie, "S_ie,st")]
-        styles: list[dict] = [
-            {
-                **CURVE_JACKET,
-                "marker": "o",
-                "markersize": 6,
-                "linewidth": 1.8,
-            }
-        ]
-        for idx in range(3):
-            vals = np.array(
-                [
-                    float(r["S_ce_st"][idx])
-                    if idx < len(r.get("S_ce_st", ()))
-                    else np.nan
-                    for r in rows
-                ],
-                dtype=float,
-            )
-            if np.isfinite(vals).any():
-                curves.append((vals, f"S_ce,st,{idx + 1}"))
-                styles.append(
-                    {
-                        **CURVE_CAPS[idx % 3],
-                        "marker": "s",
-                        "markersize": 5,
-                        "linewidth": 1.8,
-                    }
-                )
-        self.plot_curves(
-            x, curves, "Structure snapshot", "Emergent scaling factor",
-            title="Structure-to-structure scaling drift",
-            styles=styles, finalize=False,
-        )
-        self.ax.axhline(
-            1.0, color="#64748b", linestyle="--", lw=1.0, alpha=0.8,
-            label="Pure geometric (1.0)",
-        )
-        self.ax.set_xticks(x)
-        self.ax.set_xticklabels(labels, rotation=12, ha="right")
-        self.ax.set_xlim(-0.4, max(len(rows) - 0.6, 0.4))
-        self.ax.legend(fontsize=8)
-        self._apply_theme()
-        self._commit_render(key)
 
     def has_finite_data(self) -> bool:
         """True when the axes hold at least one line with finite points."""
