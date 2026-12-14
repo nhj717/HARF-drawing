@@ -19,6 +19,7 @@ from src.models import (
     DEFAULT_D0_MM,
     DEFAULT_DC0_MM,
     CaneDrawInputs,
+    ChannelTopBC,
     InputError,
     RingSpec,
     SimulationInputs,
@@ -32,7 +33,12 @@ from src.models import (
     mm_per_min_to_m_per_s,
     r_contact_radius,
 )
-from src.physics import JacketModel, solve_jacket
+from src.physics import (
+    JacketModel,
+    core_channel_conductance_factor,
+    solve_jacket,
+    tangent_annulus_conductance_factor,
+)
 from src.scaling import cane_to_stack, get_scaling_presets
 from src.solvers import run_cane_draw
 
@@ -325,3 +331,66 @@ def test_cane_draw_zero_surface_tension_analytical_limit() -> None:
     assert all(np.isclose(s, 1.0, rtol=1e-6) for s in res.S_ce_st)
     assert np.isclose(res.OD_c, stack.OD_stack / 5.0, rtol=1e-6)
     assert np.isclose(res.ID_c, stack.ID_stack / 5.0, rtol=1e-6)
+
+
+def test_top_blocked_conductance_and_sealed_cane_invariants() -> None:
+    """Conductance analytical limits + sealed/blocked cane draw without warnings."""
+    k = 0.9999
+    phi_t = tangent_annulus_conductance_factor(k)
+    phi_c = 1.0 - k**4 - (1.0 - k**2) ** 2 / np.log(1.0 / k)
+    assert tangent_annulus_conductance_factor(0.0) == 1.0
+    assert np.isclose(phi_t / phi_c, 2.5, rtol=1e-3)
+
+    a_free, r_eff4 = core_channel_conductance_factor(0.01, 0.0, 6)
+    assert np.isclose(a_free, np.pi * 0.01**2, rtol=1e-12)
+    assert np.isclose(r_eff4, 0.01**4, rtol=1e-12)
+
+    preset = get_scaling_presets()[1]
+    stack = cane_to_stack(
+        preset.cane,
+        S_ie_st=1.0,
+        S_ce_st=(1.0, 1.0),
+        S_stack=5.0,
+    )
+    inp = SimulationInputs(
+        r0=stack.ID_stack / 2.0,
+        R0=stack.OD_stack / 2.0,
+        rings=tuple(
+            RingSpec(Rc0=D / 2.0, rc0=d / 2.0)
+            for D, d in zip(stack.Delta_st, stack.d_st, strict=True)
+        ),
+        n_capillaries=stack.n_cap,
+        w0=mm_per_min_to_m_per_s(4.0),
+        tension=grams_to_newtons(84.0),
+        Pcore=0.0,
+        Pcap=(0.0, 0.0),
+    )
+    res_seal = run_cane_draw(
+        inp,
+        CaneDrawInputs(
+            S_stack_target=5.0,
+            core_bc=ChannelTopBC.BOTH_SEALED,
+            cap_bc=ChannelTopBC.BOTH_SEALED,
+        ),
+        dz=1e-4,
+    )
+    assert res_seal.ok and res_seal.result is not None and res_seal.result.finite()
+    assert np.isclose(res_seal.S_ie_st, 1.0, rtol=1e-6)
+    assert all(np.isclose(s, 1.0, rtol=1e-6) for s in res_seal.S_ce_st)
+
+    res_blk = run_cane_draw(
+        inp,
+        CaneDrawInputs(
+            S_stack_target=5.0,
+            core_bc=ChannelTopBC.TOP_BLOCKED,
+            cap_bc=ChannelTopBC.TOP_BLOCKED,
+            L_cane=1.0,
+        ),
+        dz=1e-4,
+    )
+    assert res_blk.ok and res_blk.result is not None and res_blk.result.finite()
+    assert res_blk.P_core_0 > 0.0
+    assert all(
+        p0 > pL >= 0.0
+        for p0, pL in zip(res_blk.P_cap_0, res_blk.P_cap_L, strict=True)
+    )

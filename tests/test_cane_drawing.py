@@ -8,15 +8,27 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from src.materials import MaterialSet
 from src.models import (
     CaneDrawInputs,
     CaneSweepInputs,
+    ChannelTopBC,
     InputError,
     RingSpec,
     SimulationInputs,
     SimulationStatus,
     grams_to_newtons,
     mm_per_min_to_m_per_s,
+)
+from src.physics import (
+    CapillaryModel,
+    core_channel_conductance_factor,
+    hanging_cane_exit_gauge_pressure,
+    solve_capillaries_top_blocked,
+    solve_capillary,
+    solve_core_top_blocked,
+    sutherland_air_viscosity,
+    tangent_annulus_conductance_factor,
 )
 from src.scaling import (
     StackGeometry,
@@ -28,6 +40,7 @@ from src.solvers import (
     compute_cane_scaling_profiles,
     run_cane_draw,
     run_cane_sweep,
+    solve_initial_tension,
 )
 
 
@@ -220,7 +233,276 @@ def test_cane_draw_infeasible_cancellation_and_validation() -> None:
     with pytest.raises(InputError):
         CaneDrawInputs(Tmax_min_C=1900.0, Tmax_max_C=1800.0).validate()
     with pytest.raises(InputError):
+        CaneDrawInputs(L_cane=-0.5).validate()
+    with pytest.raises(InputError):
+        CaneDrawInputs(core_bc="open").validate()  # type: ignore[arg-type]
+    with pytest.raises(InputError):
+        CaneDrawInputs(cap_bc="bad").validate()  # type: ignore[arg-type]
+    with pytest.raises(InputError):
         CaneSweepInputs(parameter="bad", start=1.0, stop=2.0, n_points=3).validate()
 
     bad_res = run_cane_draw(inp, CaneDrawInputs(S_stack_target=0.5))
     assert bad_res.status == SimulationStatus.INPUT_ERROR
+
+
+def test_conductance_analytical_anchors() -> None:
+    """Closed-form analytical limits for tangent annulus, core, and exit BC."""
+    assert tangent_annulus_conductance_factor(0.0) == 1.0
+    assert tangent_annulus_conductance_factor(1.0) == 0.0
+
+    # Narrow-gap exact limit: phi_tangent / phi_concentric -> 2.5, leading (10/3) d^3.
+    k_narrow = 0.9999
+    delta = 1.0 - k_narrow
+    phi_t = tangent_annulus_conductance_factor(k_narrow)
+    phi_c = 1.0 - k_narrow**4 - (1.0 - k_narrow**2) ** 2 / np.log(1.0 / k_narrow)
+    assert np.isclose(phi_t / phi_c, 2.5, rtol=1e-3)
+    assert np.isclose(phi_t, (10.0 / 3.0) * delta**3, rtol=1e-4)
+
+    # Piercy-Hooper-Winny bipolar eccentric-annulus series at k = 0.5, eps -> 1.
+    k = 0.5
+    eps = 0.99999
+    e = eps * (1.0 - k)
+    f = (1.0 - k**2 + e**2) / (2.0 * e)
+    m = np.sqrt(f**2 - 1.0)
+    alpha = np.arccosh((1.0 - k**2 - e**2) / (2.0 * k * e))
+    beta = np.arccosh(f)
+    n_idx = np.arange(1, 3000)
+    series = np.sum(
+        n_idx
+        * np.exp(-n_idx * (alpha + beta))
+        / np.sinh(n_idx * (alpha - beta))
+    )
+    phi_phw = (
+        1.0
+        - k**4
+        - 4.0 * e**2 * m**2 / (alpha - beta)
+        - 8.0 * e**2 * m**2 * series
+    )
+    assert np.isclose(tangent_annulus_conductance_factor(k), phi_phw, rtol=1e-4)
+
+    # Core channel reduces identically to circular pipe at Rc1 = 0.
+    r_val = 0.011
+    a_free, r_eff4 = core_channel_conductance_factor(r_val, 0.0, 8)
+    assert np.isclose(a_free, np.pi * r_val**2, rtol=1e-12)
+    assert np.isclose(r_eff4, r_val**4, rtol=1e-12)
+
+    # Strictly positive conductance even when n_cap = 2 touches at center.
+    a_touch, r_eff4_touch = core_channel_conductance_factor(r_val, 0.5 * r_val, 2)
+    assert a_touch > 0.0
+    assert r_eff4_touch > 0.0
+
+    # Sutherland viscosity sanity and exit BC zero limits.
+    assert 1.7e-5 < sutherland_air_viscosity(293.15) < 1.9e-5
+    assert sutherland_air_viscosity(2000.0) > sutherland_air_viscosity(293.15)
+    assert hanging_cane_exit_gauge_pressure(1e-7, 1e8, 1e-6, 0.05, 0.0) == 0.0
+    assert hanging_cane_exit_gauge_pressure(1e-7, 0.0, 1e-6, 0.05, 5.0) == 0.0
+
+
+def test_top_blocked_inviscid_gas_limit() -> None:
+    """With mu_gas_scale = 0, top-blocked BVP recovers exact open-top P = 0."""
+    inp, _ = _stack_sim_inputs(1)  # 2-ring NANF stack
+    res_open = run_cane_draw(inp, CaneDrawInputs(S_stack_target=5.0))
+    assert res_open.ok and res_open.result is not None
+    proc = inp.with_process(Tmax_C=res_open.Tmax_C, Pcore=0.0, Pcap=(0.0, 0.0))
+    materials = MaterialSet.build(proc)
+    tens = solve_initial_tension(proc, materials, rtol=1e-9, xtol=1e-12)
+    assert tens.run is not None and tens.run.ok
+
+    # Core BVP inviscid limit
+    core_run = solve_core_top_blocked(
+        tens.run,
+        proc,
+        lambda z: np.full_like(np.asarray(z, dtype=float), proc.rings[0].Rc0),
+        L_cane=2.0,
+        mu_gas_scale=0.0,
+    )
+    assert core_run.ok
+    assert abs(core_run.P_core_0) < 1e-8
+    assert abs(core_run.P_core_L) < 1e-8
+
+    # Coupled 2-ring capillary BVP inviscid limit matches CapillaryModel (P=0).
+    bvp_run = solve_capillaries_top_blocked(
+        tens.run,
+        proc,
+        materials,
+        L_cane=2.0,
+        p_scales=(500.0, 1500.0),
+        mu_gas_scale=0.0,
+    )
+    assert bvp_run.ok
+    for i in range(2):
+        assert abs(bvp_run.P_cap_0[i]) < 1e-6
+        assert abs(bvp_run.P_cap_L[i]) < 1e-6
+        cap_ref = solve_capillary(
+            CapillaryModel(
+                proc, materials, i, 0.0, tens.run.traj, tens.run.z_stop
+            ),
+            rtol=1e-9,
+        )
+        assert np.isclose(bvp_run.capillary_runs[i].uc_end, cap_ref.uc_end, rtol=1e-5)
+
+
+@pytest.mark.parametrize("preset_idx", [0, 1, 2])
+def test_cane_draw_both_sealed_exact_fixed_points(preset_idx: int) -> None:
+    """BOTH_SEALED yields exact S_ie = 1 and/or S_ce = 1 with ordered pressures."""
+    inp, stack = _stack_sim_inputs(preset_idx)
+    res_both = run_cane_draw(
+        inp,
+        CaneDrawInputs(
+            S_stack_target=5.0,
+            core_bc=ChannelTopBC.BOTH_SEALED,
+            cap_bc=ChannelTopBC.BOTH_SEALED,
+        ),
+        dz=1e-4,
+    )
+    assert res_both.ok and res_both.result is not None
+    assert res_both.result.finite()
+    assert np.isclose(res_both.S_stack, 5.0, rtol=1e-4)
+    assert np.isclose(res_both.S_ie_st, 1.0, rtol=1e-6)
+    assert res_both.P_core_0 > 0.0
+    assert np.isclose(res_both.P_core_0, res_both.P_core_L, rtol=1e-12)
+    prev_p = res_both.P_core_0
+    for i in range(inp.nb_nested):
+        assert np.isclose(res_both.S_ce_st[i], 1.0, rtol=1e-6)
+        assert res_both.P_cap_0[i] > prev_p
+        prev_p = res_both.P_cap_0[i]
+    # Exact geometric scaling parity when both core & caps are sealed.
+    assert np.isclose(res_both.OD_c, stack.OD_stack / res_both.S_stack, rtol=1e-5)
+    assert np.isclose(res_both.ID_c, stack.ID_stack / res_both.S_stack, rtol=1e-5)
+
+    # Core OPEN + Caps BOTH_SEALED -> P_core == 0, S_ie < 1, S_ce == 1.
+    res_caps_only = run_cane_draw(
+        inp,
+        CaneDrawInputs(
+            S_stack_target=5.0,
+            core_bc=ChannelTopBC.OPEN,
+            cap_bc=ChannelTopBC.BOTH_SEALED,
+        ),
+        dz=1e-4,
+    )
+    assert res_caps_only.ok
+    assert res_caps_only.P_core_0 == 0.0
+    assert res_caps_only.S_ie_st < 1.0
+    for i in range(inp.nb_nested):
+        assert np.isclose(res_caps_only.S_ce_st[i], 1.0, rtol=1e-6)
+
+
+def test_cane_draw_all_nine_bc_combinations_and_l_cane_monotonicity() -> None:
+    """All 9 (core_bc, cap_bc) combos converge; L_cane lifts S_ce toward 1."""
+    inp1, stack1 = _stack_sim_inputs(0)
+    results_1 = {}
+    warm_1: float | None = None
+    for core_bc in ChannelTopBC:
+        for cap_bc in ChannelTopBC:
+            res = run_cane_draw(
+                inp1,
+                CaneDrawInputs(
+                    S_stack_target=5.0,
+                    core_bc=core_bc,
+                    cap_bc=cap_bc,
+                    L_cane=1.0,
+                ),
+                dz=1e-4,
+                warm_Tmax_C=warm_1,
+            )
+            assert res.ok, f"Failed for ({core_bc}, {cap_bc}): {res.message}"
+            if warm_1 is None:
+                warm_1 = res.Tmax_C
+            assert res.result is not None and res.result.finite()
+            assert res.result.P_core_z is not None
+            assert len(res.result.P_core_z) == len(res.result.z)
+            assert len(res.result.P_cap_z) == 1
+            assert len(res.result.P_cap_z[0]) == len(res.result.z)
+            results_1[(core_bc, cap_bc)] = res
+
+    # Sealing ONLY core while leaving caps open compresses ring 1 further.
+    assert (
+        results_1[(ChannelTopBC.BOTH_SEALED, ChannelTopBC.OPEN)].S_ce_st[0]
+        < results_1[(ChannelTopBC.OPEN, ChannelTopBC.OPEN)].S_ce_st[0]
+    )
+    assert np.isclose(
+        results_1[(ChannelTopBC.BOTH_SEALED, ChannelTopBC.OPEN)].S_ie_st,
+        1.0,
+        rtol=1e-6,
+    )
+    assert (
+        results_1[(ChannelTopBC.TOP_BLOCKED, ChannelTopBC.TOP_BLOCKED)].P_core_0
+        > 0.0
+    )
+
+    # Algebraic stack_to_cane parity holds in TOP_BLOCKED mode.
+    res_tb = results_1[(ChannelTopBC.TOP_BLOCKED, ChannelTopBC.TOP_BLOCKED)]
+    drawn_stack = replace(
+        stack1,
+        S_stack=res_tb.S_stack,
+        S_ie_st=res_tb.S_ie_st,
+        S_ce_st=res_tb.S_ce_st,
+    )
+    cane_alg = stack_to_cane(drawn_stack)
+    assert np.isclose(res_tb.OD_c, cane_alg.OD_c, rtol=1e-6)
+    assert np.isclose(res_tb.d_c[0], cane_alg.d_c[0], rtol=1e-6)
+    assert np.isclose(res_tb.t_c[0], cane_alg.t_c[0], rtol=1e-6)
+
+    # 2-ring monotone L_cane convergence: OPEN < L=0 < L=1 < L=5 < L=50 < SEALED.
+    inp2, _ = _stack_sim_inputs(1)
+    r_open = run_cane_draw(
+        inp2, CaneDrawInputs(S_stack_target=5.0), dz=1e-4, warm_Tmax_C=warm_1
+    )
+    r_seal = run_cane_draw(
+        inp2,
+        CaneDrawInputs(
+            S_stack_target=5.0,
+            core_bc=ChannelTopBC.OPEN,
+            cap_bc=ChannelTopBC.BOTH_SEALED,
+        ),
+        dz=1e-4,
+        warm_Tmax_C=r_open.Tmax_C,
+    )
+    prev_p0 = [0.0, 0.0]
+    prev_sce = list(r_open.S_ce_st)
+    for L_c in (0.0, 1.0, 5.0, 50.0):
+        r_blk = run_cane_draw(
+            inp2,
+            CaneDrawInputs(
+                S_stack_target=5.0,
+                core_bc=ChannelTopBC.OPEN,
+                cap_bc=ChannelTopBC.TOP_BLOCKED,
+                L_cane=L_c,
+            ),
+            dz=1e-4,
+            warm_Tmax_C=r_open.Tmax_C,
+        )
+        assert r_blk.ok
+        for i in range(2):
+            if L_c == 0.0:
+                assert abs(r_blk.P_cap_L[i]) < 1e-6
+            else:
+                assert r_blk.P_cap_L[i] > 0.0
+            assert r_blk.P_cap_0[i] > r_blk.P_cap_L[i]
+            assert prev_p0[i] < r_blk.P_cap_0[i] < r_seal.P_cap_0[i]
+            assert prev_sce[i] < r_blk.S_ce_st[i] < 1.0
+            prev_p0[i] = r_blk.P_cap_0[i]
+            prev_sce[i] = r_blk.S_ce_st[i]
+
+    # 3-ring DNANF: TOP_BLOCKED & BOTH_SEALED core with TOP_BLOCKED capillaries.
+    inp3, _ = _stack_sim_inputs(2)
+    for c_bc in (ChannelTopBC.TOP_BLOCKED, ChannelTopBC.BOTH_SEALED):
+        r3 = run_cane_draw(
+            inp3,
+            CaneDrawInputs(
+                S_stack_target=5.0,
+                core_bc=c_bc,
+                cap_bc=ChannelTopBC.TOP_BLOCKED,
+                L_cane=1.0,
+            ),
+            dz=1e-4,
+            warm_Tmax_C=r_open.Tmax_C,
+        )
+        assert r3.ok and r3.result is not None and r3.result.finite()
+        assert r3.P_core_0 > 0.0
+        assert len(r3.P_cap_0) == 3
+        assert all(
+            p0 > pL >= 0.0
+            for p0, pL in zip(r3.P_cap_0, r3.P_cap_L, strict=True)
+        )
+        assert all(0.0 < s < 1.0 for s in r3.S_ce_st)

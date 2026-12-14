@@ -36,10 +36,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.integrate import solve_ivp
+from scipy.integrate import solve_bvp, solve_ivp
+from scipy.special import polygamma
 
 from src.materials import MaterialSet
-from src.models import SimulationInputs, SimulationStatus
+from src.models import (
+    DEFAULT_P_ATM_PA,
+    DEFAULT_T_ROOM_K,
+    SimulationInputs,
+    SimulationStatus,
+)
 
 __all__ = [
     "CAPILLARY_ATOL",
@@ -52,10 +58,18 @@ __all__ = [
     "DenseTrajectory",
     "JacketModel",
     "JacketRun",
+    "TopBlockedCapillariesRun",
+    "TopBlockedCoreRun",
     "assemble_simulation_result",
+    "core_channel_conductance_factor",
+    "hanging_cane_exit_gauge_pressure",
     "rhs_unreduced",
+    "solve_capillaries_top_blocked",
     "solve_capillary",
+    "solve_core_top_blocked",
     "solve_jacket",
+    "sutherland_air_viscosity",
+    "tangent_annulus_conductance_factor",
     "uniform_grid",
     "unreduced_atol",
 ]
@@ -192,7 +206,12 @@ def _jacket_derivatives(
     cp = model.m.cp(T)
     area = R2 - r2
     dwdz = tau / (3.0 * math.pi * mu * area)
-    duJdz = _annulus_flux_rhs(model.Pcore, R2, r2, mu, gam)
+    pcore = (
+        model.Pcore
+        if model.pcore_fn is None
+        else float(model.pcore_fn(z))
+    )
+    duJdz = _annulus_flux_rhs(pcore, R2, r2, mu, gam)
     dtaudz = (
         rho * math.pi * area * (w * dwdz - model.g)
         - gam * math.pi * (duJdz - R2 * dwdz) / (2.0 * R * w)
@@ -217,7 +236,10 @@ class JacketModel:
     """
 
     def __init__(
-        self, inputs: SimulationInputs, materials: MaterialSet
+        self,
+        inputs: SimulationInputs,
+        materials: MaterialSet,
+        pcore_fn: Callable[[float], float] | None = None,
     ) -> None:
         self.inputs = inputs
         self.m = materials
@@ -226,6 +248,7 @@ class JacketModel:
         self.w0 = inputs.w0
         self.dJ0 = inputs.delta_J0
         self.Pcore = inputs.Pcore
+        self.pcore_fn = pcore_fn
         self.g = inputs.g
         self.sigma = inputs.sigma
         self.N_heat = inputs.N_heat
@@ -341,6 +364,7 @@ class CapillaryModel:
         delta_p: float,
         jacket_traj: DenseTrajectory,
         jacket_z_end: float,
+        dp_fn: Callable[[float], float] | None = None,
     ) -> None:
         ring = inputs.rings[ring_index]
         self.ring_index = int(ring_index)
@@ -350,6 +374,7 @@ class CapillaryModel:
         self.Lfour = inputs.Lfour
         self.dc0 = inputs.delta_c0(ring_index)
         self.dP = float(delta_p)
+        self.dp_fn = dp_fn
         self.mats = materials.rings[ring_index]
         self.traj = jacket_traj
         self.z_max = float(jacket_z_end)
@@ -375,7 +400,8 @@ class CapillaryModel:
             rc2 = max((uc - self.dc0) / w, self._rc2_floor)
             mu = self.mats.viscosity(T)
             gam = self.mats.gamma(T)
-            val = _annulus_flux_rhs(self.dP, Rc2, rc2, mu, gam)
+            dp = self.dP if self.dp_fn is None else float(self.dp_fn(float(z)))
+            val = _annulus_flux_rhs(dp, Rc2, rc2, mu, gam)
             if not (math.isfinite(val) and abs(val) <= _HUGE):
                 return (_HUGE,)
             return (val,)
@@ -695,6 +721,8 @@ def assemble_simulation_result(
     elapsed_s: float = 0.0,
     diagnostics=None,
     status_override: SimulationStatus | None = None,
+    p_core_z: np.ndarray | None = None,
+    p_cap_z: Sequence[np.ndarray] = (),
 ):
     """Build a :class:`SimulationResult` from a jacket + capillary runs.
 
@@ -763,6 +791,552 @@ def assemble_simulation_result(
         tau0=tau0,
         diagnostics=diagnostics,
         elapsed_s=elapsed_s,
+        P_core_z=None if p_core_z is None else np.asarray(p_core_z, dtype=float),
+        P_cap_z=tuple(np.asarray(a, dtype=float) for a in p_cap_z),
+    )
+
+
+# --------------------------------------------------------------------------
+# Top-blocked & nested-channel gas-flow physics (Stage-1 cane drawing)
+# --------------------------------------------------------------------------
+
+
+def sutherland_air_viscosity(T: float | np.ndarray) -> float | np.ndarray:
+    """Dynamic viscosity of air ``mu_g(T)`` [Pa s] via Sutherland's law.
+
+    Temperature ``T`` [K] is safely clamped to ``[200, 5000] K``.
+    """
+    tc = np.clip(np.asarray(T, dtype=float), 200.0, 5000.0)
+    val = 1.716e-5 * (tc / 273.15) ** 1.5 * (273.15 + 110.4) / (tc + 110.4)
+    return float(val) if np.ndim(T) == 0 else val
+
+
+def tangent_annulus_conductance_factor(
+    kappa: float | np.ndarray,
+) -> float | np.ndarray:
+    """Exact laminar Poiseuille conductance factor for a tangent eccentric annulus.
+
+    For an inner cylinder of outer radius ``R_in`` sitting tangent inside a
+    bore of radius ``r_out`` with radius ratio ``kappa = R_in / r_out`` in
+    ``[0, 1)``, returns ``phi_tangent(kappa)`` such that the Poiseuille flux is
+    ``Q = (pi r_out^4 / (8 mu_g)) * phi_tangent(kappa) * (-dp/dz)``:
+
+    .. math::
+        \\phi_{\\text{tangent}}(\\kappa)
+        = 1 - \\kappa^4 - 4 \\kappa^2 \\psi_1\\!\\left(\\frac{1}{1 - \\kappa}\\right)
+
+    Uses the exact narrow-gap expansion
+    ``(10/3) d^3 - 5 d^4 + 2 d^5`` (``d = 1 - kappa``) for ``kappa >= 0.999``,
+    exact ``1.0`` for ``kappa <= 0``, and ``0.0`` for ``kappa >= 1``.
+    """
+    k_in = np.asarray(kappa, dtype=float)
+    scalar = k_in.ndim == 0
+    k = np.atleast_1d(k_in)
+    out = np.ones_like(k, dtype=float)
+    mid = (k > 0.0) & (k < 0.999)
+    if np.any(mid):
+        km = k[mid]
+        out[mid] = 1.0 - km**4 - 4.0 * km**2 * polygamma(1, 1.0 / (1.0 - km))
+    hi = k >= 0.999
+    if np.any(hi):
+        d = np.clip(1.0 - k[hi], 0.0, 1.0)
+        out[hi] = (10.0 / 3.0) * d**3 - 5.0 * d**4 + 2.0 * d**5
+    out = np.maximum(out, 0.0)
+    return float(out[0]) if scalar else out
+
+
+def core_channel_conductance_factor(
+    r: float | np.ndarray,
+    Rc1: float | np.ndarray,
+    n_cap: int,
+) -> tuple[float | np.ndarray, float | np.ndarray]:
+    """Free gas area ``A_free`` [m^2] and effective ``r_eff^4`` [m^4] of the core.
+
+    For a circular bore of radius ``r`` lined with ``n_cap`` tangent
+    capillaries of outer radius ``Rc1``:
+
+    * ``A_free = pi * max(r^2 - n_cap * Rc1^2, 0.01 * r^2)``
+    * ``r_inscr = max(r - 2 * Rc1, 0)`` (inscribed central core circle)
+    * ``r_h = (A_free / pi) / (r + n_cap * Rc1)`` (wetted hydraulic radius)
+    * ``r_eff^4 = max(r_inscr^4, (A_free / pi) * r_h^2)``
+
+    Reduces identically to ``(pi * r^2, r^4)`` as ``Rc1 -> 0``, remains
+    strictly positive even when ``n_cap = 2`` touches at the center, and obeys
+    Rayleigh's Stokes monotonicity lower bound ``>= r_inscr^4``.
+    """
+    scalar = np.ndim(r) == 0 and np.ndim(Rc1) == 0
+    r_arr = np.maximum(np.asarray(r, dtype=float), 1e-15)
+    rc1_arr = np.maximum(np.asarray(Rc1, dtype=float), 0.0)
+    n = max(int(n_cap), 0)
+    free_r2 = np.maximum(r_arr**2 - n * rc1_arr**2, 0.01 * r_arr**2)
+    A_free = math.pi * free_r2
+    r_inscr = np.maximum(r_arr - 2.0 * rc1_arr, 0.0)
+    r_h = free_r2 / np.maximum(r_arr + n * rc1_arr, 1e-15)
+    r_eff4 = np.maximum(r_inscr**4, free_r2 * r_h**2)
+    if scalar:
+        return float(A_free), float(r_eff4)
+    return A_free, r_eff4
+
+
+def hanging_cane_exit_gauge_pressure(
+    Phi: float,
+    inv_c_L: float,
+    A_L: float,
+    w_L: float,
+    L_cane: float,
+    *,
+    p_atm: float = DEFAULT_P_ATM_PA,
+) -> float:
+    """Exact compressible isothermal gauge pressure ``p(L)`` [Pa] at furnace exit.
+
+    Integrates the steady moving-wall compressible Poiseuille equation backward
+    from the open bottom tip ``z = L + L_cane`` (``P = p_atm``) to ``z = L``,
+    where ``inv_c_L = 8 * mu_g(T_room) / (pi * r_eff^4)`` is the hydraulic
+    resistance per unit length [Pa s / m^4].  Backward integration is
+    exponentially stable toward ``beta = Phi * p_atm / (A_L * w_L)`` for any
+    stiffness, returns ``0.0`` identically when ``L_cane <= 0`` or
+    ``inv_c_L <= 0`` (inviscid limit), and approaches the sealed equilibrium
+    continuously as ``L_cane -> inf``.
+    """
+    if L_cane <= 0.0 or inv_c_L <= 0.0:
+        return 0.0
+    Aw = A_L * w_L
+    if Aw <= 1e-30:
+        # Stationary compressible Poiseuille limit
+        p_sq = p_atm * p_atm + 2.0 * p_atm * max(Phi, 0.0) * L_cane * inv_c_L
+        return math.sqrt(max(p_sq, 1.0)) - p_atm
+    beta = max(Phi * p_atm / Aw, 1.0)
+    lam = Aw * inv_c_L
+    if lam * L_cane / max(beta, p_atm) > 40.0:
+        return beta - p_atm
+    n_sub = 25
+    h = L_cane / n_sub
+    P = p_atm
+    h_lam = h * lam
+    four_h_lam_beta = 4.0 * h_lam * beta
+    for _ in range(n_sub):
+        b = h_lam - P
+        P = 0.5 * (-b + math.sqrt(b * b + four_h_lam_beta))
+    return P - p_atm
+
+
+@dataclass
+class TopBlockedCoreRun:
+    """Outcome of the 1-channel top-blocked central-core gas BVP."""
+
+    ok: bool
+    p_fn: Callable[[float | np.ndarray], float | np.ndarray]
+    P_core_0: float
+    P_core_L: float
+    message: str = ""
+
+
+@dataclass
+class TopBlockedCapillariesRun:
+    """Outcome of the coupled ``2N``-state top-blocked capillary BVP."""
+
+    ok: bool
+    status: SimulationStatus
+    capillary_runs: tuple[CapillaryRun, ...]
+    p_cap_fns: tuple[Callable[[np.ndarray], np.ndarray], ...]
+    P_cap_0: tuple[float, ...]
+    P_cap_L: tuple[float, ...]
+    message: str = ""
+    ring: int | None = None
+
+
+class _BvpRingFluxSolution:
+    """Adapter exposing one ring's ``u_{c,i}(z)`` from a ``solve_bvp`` spline."""
+
+    def __init__(self, bvp_sol, ring_idx: int, rc0_sq_w0: float, dc0: float) -> None:
+        self._sol = bvp_sol
+        self._state_idx = 2 * ring_idx
+        self._rc0_sq_w0 = float(rc0_sq_w0)
+        self._dc0 = float(dc0)
+
+    def sol(self, z):
+        z_arr = np.atleast_1d(np.asarray(z, dtype=float))
+        s_val = np.maximum(self._sol.sol(z_arr)[self._state_idx], 0.0)
+        uc = s_val * self._rc0_sq_w0 + self._dc0
+        return uc[None, :]
+
+
+def _make_bvp_mesh(
+    L: float, Lfour: float, n_hot: int = 60, n_cold: int = 40
+) -> np.ndarray:
+    """Initial collocation mesh on ``[0, L]`` explicitly containing ``Lfour``."""
+    if 0.0 < Lfour < L:
+        return np.unique(
+            np.concatenate(
+                [np.linspace(0.0, Lfour, n_hot), np.linspace(Lfour, L, n_cold)]
+            )
+        )
+    return np.linspace(0.0, L, n_hot + n_cold)
+
+
+def solve_core_top_blocked(
+    jacket_run: JacketRun,
+    inputs: SimulationInputs,
+    Rc1_fn: Callable[[np.ndarray], np.ndarray],
+    L_cane: float,
+    *,
+    p_scale: float = 500.0,
+    p_atm: float = DEFAULT_P_ATM_PA,
+    T_room: float = DEFAULT_T_ROOM_K,
+    mu_gas_scale: float = 1.0,
+    cancel_event=None,
+) -> TopBlockedCoreRun:
+    """Solve the 1-state + 1-param compressible BVP for top-blocked core pressure.
+
+    State: ``q(z) = p_core(z) / p_scale``; parameter ``q0 = p_core(0) / p_scale``.
+    """
+    L = inputs.L
+    Lfour = inputs.Lfour
+    w0 = inputs.w0
+    dJ0 = inputs.delta_J0
+    n_cap = inputs.n_capillaries
+    traj = jacket_run.traj
+    p_sc = max(float(p_scale), 50.0)
+    mu_scale = max(float(mu_gas_scale), 0.0)
+
+    A0, _ = core_channel_conductance_factor(inputs.r0, inputs.rings[0].Rc0, n_cap)
+    A0 = float(A0)
+
+    def ode(zm, ym, pm):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComputationCancelled()
+        yj = traj(zm)
+        w = np.maximum(yj[1], 1e-12 * w0)
+        r = np.sqrt(np.maximum((yj[2] - dJ0) / w, 1e-16 * inputs.r0**2))
+        T = np.maximum(yj[3], 200.0)
+        Rc1 = np.maximum(np.asarray(Rc1_fn(zm), dtype=float), 0.0)
+        A_free, r_eff4 = core_channel_conductance_factor(r, Rc1, n_cap)
+        mu_g = mu_scale * sutherland_air_viscosity(T)
+        inv_c = (8.0 * mu_g) / (math.pi * r_eff4)
+        p0_abs = max(p_atm + float(pm[0]) * p_sc, 1e3)
+        Phi = A0 * w0 * (p0_abs / p_atm)
+        p_abs = np.maximum(p_atm + ym[0] * p_sc, 1e3)
+        dp_dz = inv_c * (A_free * w - Phi * (T / T_room) * (p_atm / p_abs))
+        return (dp_dz / p_sc)[None, :]
+
+    def bc(ya, yb, pm):
+        yjL = traj.state(L)
+        wL = max(float(yjL[1]), 1e-12 * w0)
+        rL = math.sqrt(max((float(yjL[2]) - dJ0) / wL, 1e-16 * inputs.r0**2))
+        Rc1L = float(np.atleast_1d(Rc1_fn(np.array([L])))[0])
+        A_L, r_eff4_L = core_channel_conductance_factor(rL, Rc1L, n_cap)
+        mu0 = mu_scale * float(sutherland_air_viscosity(T_room))
+        inv_c_L = (8.0 * mu0) / (math.pi * float(r_eff4_L))
+        p0_abs = max(p_atm + float(pm[0]) * p_sc, 1e3)
+        Phi = A0 * w0 * (p0_abs / p_atm)
+        pL_req = hanging_cane_exit_gauge_pressure(
+            Phi, inv_c_L, float(A_L), wL, L_cane, p_atm=p_atm
+        )
+        return np.array([ya[0] - pm[0], yb[0] - pL_req / p_sc])
+
+    z_mesh = _make_bvp_mesh(L, Lfour)
+    sol = None
+    for q0_init in (0.05, 0.5, 1.0):
+        y_init = (q0_init * (1.0 - 0.5 * z_mesh / L))[None, :]
+        cand = solve_bvp(
+            ode, bc, z_mesh, y_init, p=np.array([q0_init]), tol=1e-6, max_nodes=4000
+        )
+        if cand.success:
+            sol = cand
+            break
+
+    if sol is None:
+        def _zero_fn(z):
+            return np.zeros_like(z, dtype=float) if np.ndim(z) else 0.0
+
+        return TopBlockedCoreRun(
+            ok=False,
+            p_fn=_zero_fn,
+            P_core_0=0.0,
+            P_core_L=0.0,
+            message="Top-blocked core pressure BVP failed to converge.",
+        )
+
+    def p_fn(z):
+        z_arr = np.atleast_1d(np.asarray(z, dtype=float))
+        zc = np.clip(z_arr, 0.0, L)
+        vals = sol.sol(zc)[0] * p_sc
+        return float(vals[0]) if np.ndim(z) == 0 else vals
+
+    return TopBlockedCoreRun(
+        ok=True,
+        p_fn=p_fn,
+        P_core_0=float(sol.sol(0.0)[0] * p_sc),
+        P_core_L=float(sol.sol(L)[0] * p_sc),
+    )
+
+
+def solve_capillaries_top_blocked(
+    jacket_run: JacketRun,
+    inputs: SimulationInputs,
+    materials: MaterialSet,
+    L_cane: float,
+    p_scales: Sequence[float],
+    *,
+    p_core_fn: float | Callable[[np.ndarray], np.ndarray] = 0.0,
+    p_atm: float = DEFAULT_P_ATM_PA,
+    T_room: float = DEFAULT_T_ROOM_K,
+    mu_gas_scale: float = 1.0,
+    cancel_event=None,
+) -> TopBlockedCapillariesRun:
+    """Solve the coupled ``2N``-state + ``N``-param top-blocked capillary BVP.
+
+    Normalized state layout per ring ``i`` in ``0 .. N-1``:
+
+    * ``y[2*i]   = s_i(z) = (u_{c,i} - Delta_{c0,i}) / (r_{c0,i}^2 w_0) = S_{ce,i}^2``
+    * ``y[2*i+1] = q_i(z) = p_i(z) / p_scale_i``
+    * parameter ``p[i] = p_i(0) / p_scale_i``
+    """
+    nb = inputs.nb_nested
+    w0 = inputs.w0
+    L = inputs.L
+    Lfour = inputs.Lfour
+    traj = jacket_run.traj
+    mu_scale = max(float(mu_gas_scale), 0.0)
+
+    rc0 = np.array([ring.rc0 for ring in inputs.rings], dtype=float)
+    Rc0 = np.array([ring.Rc0 for ring in inputs.rings], dtype=float)
+    dc0 = np.array([inputs.delta_c0(i) for i in range(nb)], dtype=float)
+    rc0_sq_w0 = rc0**2 * w0
+    A0 = np.array(
+        [
+            math.pi * (rc0[i] ** 2 - (Rc0[i + 1] ** 2 if i + 1 < nb else 0.0))
+            for i in range(nb)
+        ],
+        dtype=float,
+    )
+    p_sc = np.maximum(np.asarray(p_scales, dtype=float), 50.0)
+    if p_sc.size != nb:
+        raise ValueError(f"p_scales length {p_sc.size} != nb_nested {nb}")
+
+    if callable(p_core_fn):
+        eval_pcore = p_core_fn
+    else:
+        p_const = float(p_core_fn)
+
+        def eval_pcore(zm):
+            return np.full_like(zm, p_const, dtype=float)
+
+    def ode(zm, ym, pm):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComputationCancelled()
+        yj = traj(zm)
+        w = np.maximum(yj[1], 1e-12 * w0)
+        T = np.maximum(yj[3], 200.0)
+        mu_g = mu_scale * sutherland_air_viscosity(T)
+        p_ext = np.asarray(eval_pcore(zm), dtype=float)
+        dy = np.empty_like(ym)
+
+        rc2 = np.empty((nb, zm.size), dtype=float)
+        Rc2 = np.empty((nb, zm.size), dtype=float)
+        p_abs = np.empty((nb, zm.size), dtype=float)
+        for i in range(nb):
+            si = np.maximum(ym[2 * i], 1e-6)
+            rc2[i] = si * rc0_sq_w0[i] / w
+            Rc2[i] = (si * rc0_sq_w0[i] + dc0[i]) / w
+            p_abs[i] = np.maximum(p_atm + ym[2 * i + 1] * p_sc[i], 1e3)
+
+        for i in range(nb):
+            p_i = ym[2 * i + 1] * p_sc[i]
+            p_out = p_ext if i == 0 else ym[2 * (i - 1) + 1] * p_sc[i - 1]
+            dp = p_i - p_out
+            r2 = rc2[i]
+            R2 = Rc2[i]
+            ri = np.sqrt(r2)
+            Ri = np.sqrt(R2)
+            mu_i = materials.rings[i].viscosity.vector(T)
+            gam_i = materials.rings[i].gamma.vector(T)
+            du_dz = (
+                dp * r2 * R2 - gam_i * ri * Ri * (ri + Ri)
+            ) / (mu_i * np.maximum(R2 - r2, 1e-30))
+            dy[2 * i] = du_dz / rc0_sq_w0[i]
+
+            if i + 1 < nb:
+                R_in2 = Rc2[i + 1]
+                kappa = np.clip(np.sqrt(R_in2 / np.maximum(r2, 1e-30)), 0.0, 0.9999)
+                phi = tangent_annulus_conductance_factor(kappa)
+                A_free = math.pi * np.maximum(r2 - R_in2, 1e-24)
+            else:
+                phi = 1.0
+                A_free = math.pi * r2
+
+            p0_abs = max(p_atm + float(pm[i]) * p_sc[i], 1e3)
+            Phi_i = A0[i] * w0 * (p0_abs / p_atm)
+            inv_c = (8.0 * mu_g) / (math.pi * np.maximum(r2**2 * phi, 1e-40))
+            dp_dz = inv_c * (
+                A_free * w - Phi_i * (T / T_room) * (p_atm / p_abs[i])
+            )
+            dy[2 * i + 1] = dp_dz / p_sc[i]
+        return dy
+
+    def bc(ya, yb, pm):
+        res = np.empty(3 * nb, dtype=float)
+        wL = max(float(traj.state(L)[1]), 1e-12 * w0)
+        mu0 = mu_scale * float(sutherland_air_viscosity(T_room))
+        rc2L = np.array(
+            [max(float(yb[2 * i]), 1e-6) * rc0_sq_w0[i] / wL for i in range(nb)],
+            dtype=float,
+        )
+        Rc2L = np.array(
+            [
+                (max(float(yb[2 * i]), 1e-6) * rc0_sq_w0[i] + dc0[i]) / wL
+                for i in range(nb)
+            ],
+            dtype=float,
+        )
+        for i in range(nb):
+            res[3 * i] = ya[2 * i] - 1.0
+            res[3 * i + 1] = ya[2 * i + 1] - pm[i]
+            if i + 1 < nb:
+                kappaL = min(
+                    max(math.sqrt(Rc2L[i + 1] / max(rc2L[i], 1e-30)), 0.0),
+                    0.9999,
+                )
+                phiL = float(tangent_annulus_conductance_factor(kappaL))
+                A_L = math.pi * max(rc2L[i] - Rc2L[i + 1], 1e-24)
+            else:
+                phiL = 1.0
+                A_L = math.pi * rc2L[i]
+            inv_c_L = (8.0 * mu0) / (
+                math.pi * max(rc2L[i] ** 2 * phiL, 1e-40)
+            )
+            p0_abs = max(p_atm + float(pm[i]) * p_sc[i], 1e3)
+            Phi_i = A0[i] * w0 * (p0_abs / p_atm)
+            pL_req = hanging_cane_exit_gauge_pressure(
+                Phi_i, inv_c_L, A_L, wL, L_cane, p_atm=p_atm
+            )
+            res[3 * i + 2] = yb[2 * i + 1] - pL_req / p_sc[i]
+        return res
+
+    z_mesh = _make_bvp_mesh(L, Lfour)
+    sol = None
+    last_msg = ""
+    for q0_val in (0.5, 1.0, 0.1):
+        y_init = np.empty((2 * nb, z_mesh.size), dtype=float)
+        for i in range(nb):
+            y_init[2 * i] = 1.0
+            y_init[2 * i + 1] = q0_val * (1.0 - 0.5 * z_mesh / L)
+        p_init = np.full(nb, q0_val, dtype=float)
+        cand = solve_bvp(
+            ode, bc, z_mesh, y_init, p=p_init, tol=1e-5, max_nodes=4000
+        )
+        if cand.success:
+            sol = cand
+            break
+        last_msg = str(cand.message)
+
+    if sol is None:
+        return TopBlockedCapillariesRun(
+            ok=False,
+            status=SimulationStatus.DIVERGED,
+            capillary_runs=(),
+            p_cap_fns=(),
+            P_cap_0=(),
+            P_cap_L=(),
+            message=(
+                "Top-blocked capillary BVP failed to converge: "
+                f"{last_msg or 'collocation did not reach tolerance.'}"
+            ),
+        )
+
+    # Validate positivity, blow-up, and strict nesting along the trajectory.
+    z_chk = np.linspace(0.0, L, 201)
+    y_chk = sol.sol(z_chk)
+    w_chk = np.maximum(traj(z_chk)[1], 1e-12 * w0)
+    rc_chk: list[np.ndarray] = []
+    Rc_chk: list[np.ndarray] = []
+    for i in range(nb):
+        s_i = y_chk[2 * i]
+        if not np.all(np.isfinite(s_i)) or np.min(s_i) <= 1e-6:
+            return TopBlockedCapillariesRun(
+                ok=False,
+                status=SimulationStatus.CAPILLARY_COLLAPSE,
+                capillary_runs=(),
+                p_cap_fns=(),
+                P_cap_0=(),
+                P_cap_L=(),
+                ring=i + 1,
+                message=f"Capillary ring {i + 1} collapsed during top-blocked draw.",
+            )
+        uc_i = s_i * rc0_sq_w0[i] + dc0[i]
+        Rc_i = np.sqrt(np.maximum(uc_i / w_chk, 0.0))
+        rc_i = np.sqrt(np.maximum((uc_i - dc0[i]) / w_chk, 0.0))
+        if np.max(Rc_i) > 10.0 * Rc0[i]:
+            return TopBlockedCapillariesRun(
+                ok=False,
+                status=SimulationStatus.CAPILLARY_BLOWUP,
+                capillary_runs=(),
+                p_cap_fns=(),
+                P_cap_0=(),
+                P_cap_L=(),
+                ring=i + 1,
+                message=f"Capillary ring {i + 1} inflated past 10 Rc0.",
+            )
+        rc_chk.append(rc_i)
+        Rc_chk.append(Rc_i)
+
+    for i in range(nb - 1):
+        if np.any(Rc_chk[i + 1] >= rc_chk[i]):
+            return TopBlockedCapillariesRun(
+                ok=False,
+                status=SimulationStatus.CAPILLARY_BLOWUP,
+                capillary_runs=(),
+                p_cap_fns=(),
+                P_cap_0=(),
+                P_cap_L=(),
+                ring=i + 2,
+                message=(
+                    f"Nested capillary ring {i + 2} contacted ring {i + 1} "
+                    "inner wall during top-blocked draw."
+                ),
+            )
+
+    cap_runs: list[CapillaryRun] = []
+    p_fns: list[Callable[[np.ndarray], np.ndarray]] = []
+    p0_list: list[float] = []
+    pL_list: list[float] = []
+    for i in range(nb):
+        adapter = _BvpRingFluxSolution(sol, i, rc0_sq_w0[i], dc0[i])
+        uc_end = float(adapter.sol(L)[0, 0])
+        cap_runs.append(
+            CapillaryRun(
+                ok=True,
+                status=SimulationStatus.SUCCESS,
+                event_name=None,
+                z_stop=L,
+                traj=DenseTrajectory([(L, adapter)], n_state=1),
+                uc_end=uc_end,
+                nfev=int(sol.niter),
+                used_radau=False,
+                ring=i,
+            )
+        )
+        scale_i = float(p_sc[i])
+        state_p = 2 * i + 1
+
+        def _make_p_fn(idx: int, sc: float):
+            def _eval(z_arr):
+                zc = np.clip(np.asarray(z_arr, dtype=float), 0.0, L)
+                return sol.sol(zc)[idx] * sc
+
+            return _eval
+
+        p_fns.append(_make_p_fn(state_p, scale_i))
+        p0_list.append(float(sol.sol(0.0)[state_p] * scale_i))
+        pL_list.append(float(sol.sol(L)[state_p] * scale_i))
+
+    return TopBlockedCapillariesRun(
+        ok=True,
+        status=SimulationStatus.SUCCESS,
+        capillary_runs=tuple(cap_runs),
+        p_cap_fns=tuple(p_fns),
+        P_cap_0=tuple(p0_list),
+        P_cap_L=tuple(pL_list),
     )
 
 

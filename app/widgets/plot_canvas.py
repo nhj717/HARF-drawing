@@ -34,12 +34,13 @@ from app.theme import (
 )
 from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from src.expressions import CompiledExpression, ExpressionError
-from src.models import SimulationResult
+from src.models import SimulationResult, pa_to_mbar
 from src.solvers import compute_cane_scaling_profiles
 
 __all__ = [
     "AXIAL_VIEWS",
     "CANE_AXIAL_VIEWS",
+    "INTERNAL_PRESSURES_VIEW",
     "SCALING_FACTORS_VIEW",
     "SCHEMATIC_VIEW",
     "S_STACK_VIEW",
@@ -53,6 +54,7 @@ TEMPERATURE_VIEW = "Temperature (°C)"
 TENSION_VIEW = "Draw tension (g)"
 SCALING_FACTORS_VIEW = "Scaling factors S_ie,st & S_ce,st"
 S_STACK_VIEW = "Draw-down ratio S_stack(z)"
+INTERNAL_PRESSURES_VIEW = "Internal pressures p(z) (mbar)"
 
 AXIAL_VIEWS: tuple[str, ...] = (
     "Velocity V (m/min)",
@@ -72,6 +74,7 @@ AXIAL_VIEWS: tuple[str, ...] = (
 CANE_AXIAL_VIEWS: tuple[str, ...] = (
     SCALING_FACTORS_VIEW,
     S_STACK_VIEW,
+    INTERNAL_PRESSURES_VIEW,
     "Velocity V (m/min)",
     "Stack/Cane OD (mm)",
     "Stack/Cane ID (mm)",
@@ -453,6 +456,48 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 "Draw-down ratio S_stack", title=view,
                 styles=[dict(CURVE_JACKET)], finalize=False,
             )
+        elif view == INTERNAL_PRESSURES_VIEW:
+            p_core = (
+                np.asarray(result.P_core_z, dtype=float)
+                if result.P_core_z is not None
+                and len(result.P_core_z) == len(z_mm)
+                else np.full_like(
+                    z_mm, float(result.inputs.Pcore), dtype=float
+                )
+            )
+            curves = [(pa_to_mbar(p_core), "Core p_core(z)")]
+            styles = [dict(CURVE_JACKET)]
+            for i in range(result.inputs.nb_nested):
+                if (
+                    i < len(result.P_cap_z)
+                    and len(result.P_cap_z[i]) == len(z_mm)
+                ):
+                    p_i = np.asarray(result.P_cap_z[i], dtype=float)
+                elif i < len(result.inputs.Pcap):
+                    p_i = np.full_like(
+                        z_mm, float(result.inputs.Pcap[i]), dtype=float
+                    )
+                else:
+                    p_i = np.zeros_like(z_mm, dtype=float)
+                curves.append(
+                    (pa_to_mbar(p_i), f"Cap #{i + 1} p_cap,{i + 1}(z)")
+                )
+                styles.append(dict(CURVE_CAPS[i % 3]))
+            if not self.plot_curves(
+                z_mm,
+                curves,
+                "z (mm)",
+                "Gauge pressure (mbar)",
+                title=view,
+                styles=styles,
+                finalize=False,
+            ):
+                return
+            y_hi = max(float(np.max(c[0])) for c in curves if len(c[0]))
+            y_lo = min(float(np.min(c[0])) for c in curves if len(c[0]))
+            if y_hi > y_lo:
+                span = y_hi - y_lo
+                self.ax.set_ylim(y_lo - 0.05 * span, y_hi + 0.45 * span)
         elif view.startswith("Velocity"):
             self.plot_curves(
                 z_mm, [(result.w * 60.0, "w(z)")],

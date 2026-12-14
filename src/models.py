@@ -34,14 +34,18 @@ import numpy as np
 
 __all__ = [
     "DEFAULT_CANE_FEED_MM_MIN",
+    "DEFAULT_CANE_L_CANE_M",
     "DEFAULT_CANE_S_STACK",
     "DEFAULT_CANE_TENSION_G",
     "DEFAULT_CANE_TMAX_MAX_C",
     "DEFAULT_CANE_TMAX_MIN_C",
+    "DEFAULT_P_ATM_PA",
+    "DEFAULT_T_ROOM_K",
     "CaneDrawInputs",
     "CaneDrawResult",
     "CaneSweepInputs",
     "CaneSweepResult",
+    "ChannelTopBC",
     "DerivedTargets",
     "FailureDiagnostics",
     "InputError",
@@ -230,8 +234,19 @@ DEFAULT_CANE_FEED_MM_MIN = 4.0
 DEFAULT_CANE_TENSION_G = 84.0
 DEFAULT_CANE_TMAX_MIN_C = 1650.0
 DEFAULT_CANE_TMAX_MAX_C = 2200.0
+DEFAULT_CANE_L_CANE_M = 1.0
+DEFAULT_P_ATM_PA = 101325.0
+DEFAULT_T_ROOM_K = 293.15
 
 MAX_NESTED_RINGS = 3
+
+
+class ChannelTopBC(enum.Enum):
+    """Top-end gas boundary condition for Stage-1 cane drawing channels."""
+
+    OPEN = "open"
+    TOP_BLOCKED = "top_blocked"
+    BOTH_SEALED = "both_sealed"
 
 
 # --------------------------------------------------------------------------
@@ -456,11 +471,14 @@ def _check_finite_scalar(name: str, value: object) -> float:
 
 @dataclass(frozen=True)
 class CaneDrawInputs:
-    """Target draw-down and temperature search window for ambient cane draw."""
+    """Target draw-down, temperature window, and top-end gas BCs for cane draw."""
 
     S_stack_target: float = DEFAULT_CANE_S_STACK
     Tmax_min_C: float = DEFAULT_CANE_TMAX_MIN_C
     Tmax_max_C: float = DEFAULT_CANE_TMAX_MAX_C
+    core_bc: ChannelTopBC = ChannelTopBC.OPEN
+    cap_bc: ChannelTopBC = ChannelTopBC.OPEN
+    L_cane: float = DEFAULT_CANE_L_CANE_M
 
     def validate(self) -> None:
         """Raise :class:`InputError` on invalid cane-draw config."""
@@ -479,6 +497,20 @@ class CaneDrawInputs:
             raise InputError(
                 f"Tmax_max_C must exceed Tmax_min_C "
                 f"(got [{t_min}, {t_max}] C)."
+            )
+        if not isinstance(self.core_bc, ChannelTopBC):
+            raise InputError(
+                f"core_bc must be a ChannelTopBC (got {self.core_bc!r})."
+            )
+        if not isinstance(self.cap_bc, ChannelTopBC):
+            raise InputError(
+                f"cap_bc must be a ChannelTopBC (got {self.cap_bc!r})."
+            )
+        l_cane = _check_finite_scalar("L_cane", self.L_cane)
+        if l_cane < 0.0:
+            raise InputError(
+                f"Hanging cane length L_cane must be non-negative "
+                f"(got {l_cane} m)."
             )
 
 
@@ -768,6 +800,8 @@ class SimulationResult:
     tau0: float = 0.0
     diagnostics: FailureDiagnostics | None = None
     elapsed_s: float = 0.0
+    P_core_z: np.ndarray | None = None
+    P_cap_z: tuple[np.ndarray, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -818,6 +852,9 @@ class SimulationResult:
         arrays = [self.z, self.tau, self.w, self.T, self.Ta, self.R, self.r]
         arrays.extend(self.Rc)
         arrays.extend(self.rc)
+        if self.P_core_z is not None:
+            arrays.append(self.P_core_z)
+        arrays.extend(self.P_cap_z)
         return all(np.all(np.isfinite(a)) for a in arrays)
 
 
@@ -861,6 +898,10 @@ class CaneDrawResult:
     S_stack: float = math.nan
     S_ie_st: float = math.nan
     S_ce_st: tuple[float, ...] = ()
+    P_core_0: float = 0.0
+    P_core_L: float = 0.0
+    P_cap_0: tuple[float, ...] = ()
+    P_cap_L: tuple[float, ...] = ()
     result: SimulationResult | None = None
     message: str = ""
     advice: str = ""
