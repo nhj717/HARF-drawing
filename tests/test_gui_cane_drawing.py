@@ -10,25 +10,31 @@ from PySide6.QtWidgets import QTabWidget
 from app.main_window import MainWindow
 from app.widgets.plot_canvas import (
     CANE_AXIAL_VIEWS,
-    INTERNAL_PRESSURES_VIEW,
+    FLOW_3D_DIAGNOSTICS_VIEW,
     SCALING_FACTORS_VIEW,
     SCHEMATIC_VIEW,
+    TEMPERATURE_VIEW,
 )
-from src.models import ChannelTopBC, SimulationStatus
+from src.models import SimulationStatus
 from tests.conftest import wait_for_result
 
 
 def test_cane_drawing_tab_minimal_layout_gating_and_badges(
     window: MainWindow, qapp
 ) -> None:
-    """Tab 7 mirrors Optimization's single-panel layout with zero extra tabs."""
+    """Tab 7 mirrors Optimization's single-panel layout with 3D toggle."""
     assert window.tabs.tabText(6) == "Cane Drawing"
     cd = window.cane_drawing_tab
 
-    # No pressure widgets, no inner QTabWidget, no sweep/comparison/export buttons.
+    # No pressure/blocked-BC widgets, no inner QTabWidget, no sweep/comparison.
     for removed in (
         "PcoreEdit",
         "pcapEdits",
+        "coreBcCombo",
+        "capBcCombo",
+        "lCaneEdit",
+        "kpiPcore0",
+        "kpiPcap0",
         "rightTabs",
         "addCompareButton",
         "saveCsvButton",
@@ -46,28 +52,15 @@ def test_cane_drawing_tab_minimal_layout_gating_and_badges(
     assert cd.tensionEdit.text() == "84"
     assert cd.feedSpeedEdit.text() == "4"
     assert cd.viewCombo.count() == len(CANE_AXIAL_VIEWS) == 15
-    assert cd.core_bc == ChannelTopBC.OPEN
-    assert cd.cap_bc == ChannelTopBC.OPEN
-    assert not cd.lCaneEdit.isEnabled()
+    assert cd.enable_3d_compensation is True
 
-    # Stateful transitions across all 9 (core_bc, cap_bc) pairs gate L_cane.
-    for core_bc in (
-        ChannelTopBC.OPEN,
-        ChannelTopBC.TOP_BLOCKED,
-        ChannelTopBC.BOTH_SEALED,
-    ):
-        for cap_bc in (
-            ChannelTopBC.OPEN,
-            ChannelTopBC.TOP_BLOCKED,
-            ChannelTopBC.BOTH_SEALED,
-        ):
-            cd.set_channel_bcs(core_bc, cap_bc)
-            assert cd.core_bc == core_bc
-            assert cd.cap_bc == cap_bc
-            expected_en = ChannelTopBC.TOP_BLOCKED in (core_bc, cap_bc)
-            assert cd.lCaneEdit.isEnabled() is expected_en
-    cd.set_channel_bcs(ChannelTopBC.OPEN, ChannelTopBC.OPEN)
-    assert not cd.lCaneEdit.isEnabled()
+    # Stateful 3D toggle: True -> False -> True
+    cd.enable3dCheck.setChecked(False)
+    assert cd.enable_3d_compensation is False
+    assert cd.to_draw_inputs().enable_3d_compensation is False
+    cd.enable3dCheck.setChecked(True)
+    assert cd.enable_3d_compensation is True
+    assert cd.to_draw_inputs().enable_3d_compensation is True
 
     # Live badges are green on default strictly nested 3-ring seed.
     assert cd.stackRatioBadge.is_ok is True
@@ -81,11 +74,14 @@ def test_cane_drawing_tab_minimal_layout_gating_and_badges(
     cd.nestedSpinBox.setValue(2)
     assert cd.dstEdits[1].isEnabled()
     assert cd.nestedBadges[0].isEnabled()
+    assert cd.kpiEll[1].isEnabled()
     cd.nestedSpinBox.setValue(3)
     assert cd.dstEdits[2].isEnabled()
     assert cd.nestedBadges[1].isEnabled()
+    assert cd.kpiEll[2].isEnabled()
     cd.nestedSpinBox.setValue(1)
     assert not cd.dstEdits[1].isEnabled()
+    assert not cd.kpiEll[1].isEnabled()
 
     # Tab 1 furnace edits update Tab 7 pre-run profile safely.
     window.parameter_tab.LfourEdit.setText("0.07")
@@ -93,33 +89,62 @@ def test_cane_drawing_tab_minimal_layout_gating_and_badges(
     assert cd.plotCanvas.has_finite_data()
 
 
-def test_cane_drawing_solve_and_all_views(
+def test_cane_drawing_3d_and_1d_solve_and_all_views(
     window: MainWindow, qapp
 ) -> None:
-    """Solve Tmax runs off-thread, populates scaling readouts, renders views."""
+    """Solve Tmax in 3D and 1D modes, populate diagnostics, render all views."""
     cd = window.cane_drawing_tab
+    cd.enable3dCheck.setChecked(True)
     cd.runButton.click()
-    res = wait_for_result(qapp, cd, timeout_s=60.0)
-    assert res.status == SimulationStatus.SUCCESS
-    assert res.ok
+    res_3d = wait_for_result(qapp, cd, timeout_s=60.0)
+    assert res_3d.status == SimulationStatus.SUCCESS
+    assert res_3d.ok
+    assert res_3d.enable_3d_compensation is True
+    assert res_3d.dT_cap_neck_K[0] < 0.0
+    assert res_3d.ellipticity[0] > 1.0
     assert cd.kpiTmax.value_text() != "--"
     assert cd.kpiSie.value_text() != "--"
+    assert cd.kpiEps.value_text() != "--"
+    assert cd.kpiDtCap1.value_text() != "--"
     assert cd.kpiSce[0].value_text() != "--"
+    assert cd.kpiEll[0].value_text() != "--"
     assert cd.pushScalingButton.isEnabled()
     assert cd.viewCombo.currentText() == SCALING_FACTORS_VIEW
 
+    # Cycle through every view (including 3-subplot 3D diagnostics + switch back)
     for i in range(cd.viewCombo.count()):
         cd.viewCombo.setCurrentIndex(i)
+        qapp.processEvents()
         view = cd.viewCombo.currentText()
         if view == SCHEMATIC_VIEW:
             assert cd.view_stack.currentIndex() == 1
             assert cd.crossSection._result_unit == "mm"
-            cd.crossSection.zmSlider.setValue(500)
+            cd.crossSection.zmSlider.setValue(1000)
             qapp.processEvents()
             assert cd.crossSection.z_label.text() != "z = -- mm"
+        elif view == FLOW_3D_DIAGNOSTICS_VIEW:
+            assert cd.view_stack.currentIndex() == 0
+            assert len(cd.plotCanvas.figure.axes) == 3
+            assert cd.plotCanvas.has_finite_data()
         else:
             assert cd.view_stack.currentIndex() == 0
+            assert len(cd.plotCanvas.figure.axes) == 1
             assert cd.plotCanvas.has_finite_data(), f"empty view {view!r}"
+
+    # Verify Temperature view overlays jacket + furnace + capillary curves.
+    cd.viewCombo.setCurrentText(TEMPERATURE_VIEW)
+    qapp.processEvents()
+    assert len(cd.plotCanvas.ax.get_lines()) >= 3
+
+    # Switch to 1D slender mode and verify clean re-solve (e1 == 1.0, dT == 0).
+    cd.enable3dCheck.setChecked(False)
+    cd.set_result(None)
+    cd.runButton.click()
+    res_1d = wait_for_result(qapp, cd, timeout_s=60.0)
+    assert res_1d.ok
+    assert res_1d.enable_3d_compensation is False
+    assert res_1d.ellipticity[0] == pytest.approx(1.0)
+    assert res_3d.Tmax_C > res_1d.Tmax_C
 
 
 def test_cane_drawing_scaling_bridge_and_config_roundtrip(
@@ -143,7 +168,8 @@ def test_cane_drawing_scaling_bridge_and_config_roundtrip(
     cd.pullStackButton.click()
     assert float(cd.sStackEdit.text()) == pytest.approx(6.0)
 
-    # Solve and push scaling back into Cane & Stack.
+    # Solve in 1D mode (fast) and push scaling back into Cane & Stack.
+    cd.enable3dCheck.setChecked(False)
     cd.runButton.click()
     res = wait_for_result(qapp, cd, timeout_s=60.0)
     assert res.ok
@@ -164,49 +190,21 @@ def test_cane_drawing_scaling_bridge_and_config_roundtrip(
         win.optimization_tab.DcoreEdit.text(),
     ) == o_before
 
-    # Config round-trip persists Cane Drawing fields cleanly (and ignores legacy keys).
-    cd.set_channel_bcs(ChannelTopBC.TOP_BLOCKED, ChannelTopBC.BOTH_SEALED)
-    cd.lCaneEdit.setText("2.5")
+    # Config round-trip persists enable_3d and silently ignores legacy BC keys.
     win.save_config(cfg_path)
     win2 = make_window(config_path=cfg_path)
     cd2 = win2.cane_drawing_tab
     assert float(cd2.sStackEdit.text()) == pytest.approx(6.0)
-    assert cd2.core_bc == ChannelTopBC.TOP_BLOCKED
-    assert cd2.cap_bc == ChannelTopBC.BOTH_SEALED
-    assert cd2.lCaneEdit.text() == "2.5"
-    assert cd2.lCaneEdit.isEnabled()
-    cd2.apply_state({"s_stack": "7.5", "comparison_rows": [{"label": "old"}]})
+    assert cd2.enable_3d_compensation is False
+    cd2.apply_state(
+        {
+            "s_stack": "7.5",
+            "enable_3d": True,
+            "core_bc": "top_blocked",
+            "cap_bc": "both_sealed",
+            "l_cane": "2.5",
+            "comparison_rows": [{"label": "old"}],
+        }
+    )
     assert float(cd2.sStackEdit.text()) == pytest.approx(7.5)
-
-
-def test_cane_drawing_top_blocked_and_sealed_ui_and_pressure_view(
-    window: MainWindow, qapp
-) -> None:
-    """Solve Top blocked & Both sealed in GUI, check readouts & pressure plot."""
-    cd = window.cane_drawing_tab
-    cd.set_channel_bcs(ChannelTopBC.TOP_BLOCKED, ChannelTopBC.TOP_BLOCKED)
-    cd.lCaneEdit.setText("2")
-    assert cd.lCaneEdit.isEnabled()
-    cd.runButton.click()
-    res_tb = wait_for_result(qapp, cd, timeout_s=60.0)
-    assert res_tb.ok
-    assert res_tb.P_core_0 > 0.0
-    assert res_tb.P_cap_0[0] > res_tb.P_cap_L[0] >= 0.0
-    assert cd.kpiPcore0.value_text() != "--"
-    assert cd.kpiPcap0[0].value_text() != "--"
-
-    cd.viewCombo.setCurrentText(INTERNAL_PRESSURES_VIEW)
-    qapp.processEvents()
-    assert cd.plotCanvas.has_finite_data()
-
-    cd.set_channel_bcs(ChannelTopBC.BOTH_SEALED, ChannelTopBC.BOTH_SEALED)
-    assert not cd.lCaneEdit.isEnabled()
-    cd.set_result(None)
-    cd.runButton.click()
-    res_bs = wait_for_result(qapp, cd, timeout_s=60.0)
-    assert res_bs.ok
-    assert res_bs.S_ie_st == pytest.approx(1.0, rel=1e-5)
-    assert res_bs.S_ce_st[0] == pytest.approx(1.0, rel=1e-5)
-    assert res_bs.P_cap_0[0] > res_bs.P_core_0 > 0.0
-    assert cd.kpiPcore0.value_text() != "--"
-    assert cd.kpiPcap0[0].value_text() != "--"
+    assert cd2.enable_3d_compensation is True

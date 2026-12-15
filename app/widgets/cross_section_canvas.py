@@ -34,7 +34,7 @@ from matplotlib.backends.backend_qtagg import (
     NavigationToolbar2QT,
 )
 from matplotlib.figure import Figure
-from matplotlib.patches import Circle, Wedge
+from matplotlib.patches import Circle, Ellipse, Wedge
 from matplotlib.ticker import MaxNLocator
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QWheelEvent
@@ -60,6 +60,7 @@ from app.theme import (
 from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from app.widgets.no_wheel import forward_wheel_to_scroll_area
 from src.models import SimulationResult
+from src.physics import elliptical_wall_and_axes
 
 __all__ = ["CrossSectionCanvas", "compute_capillary_centers"]
 
@@ -735,6 +736,85 @@ class CrossSectionCanvas(DeferredMplMixin, QWidget):
                         )
                     )
 
+    def _draw_elliptical_capillary_rings(
+        self,
+        r_bore: float,
+        rings_o: list[float],
+        rings_i: list[float],
+        ellipticities: list[float],
+        n_cap: int,
+    ) -> int:
+        """Draw radially squashed ovoid capillary rings (tangent to parent)."""
+        n_rings = min(len(rings_o), len(rings_i), len(ellipticities))
+        rho = float(r_bore)
+        host_b = float(r_bore)
+        drawn = 0
+        for i in range(n_rings):
+            rc_o = float(rings_o[i])
+            rc_i = float(rings_i[i])
+            e_i = max(float(ellipticities[i]), 1.0)
+            if not (math.isfinite(rc_o) and math.isfinite(rc_i) and math.isfinite(e_i)):
+                break
+            if rc_o <= 0.0 or rc_i <= 0.0:
+                break
+            a_in, b_in, t_ell, a_out, b_out = elliptical_wall_and_axes(
+                rc_o, rc_i, e_i
+            )
+            if b_out > host_b:
+                break
+            rho = (
+                (float(r_bore) - b_out)
+                if i == 0
+                else (rho + host_b - b_out)
+            )
+            if not math.isfinite(rho) or rho < 0.0:
+                break
+            neon = RING_FACE_COLORS[i % len(RING_FACE_COLORS)]
+            for k in range(int(n_cap)):
+                theta = 2.0 * math.pi * k / int(n_cap)
+                deg = math.degrees(theta)
+                cx = rho * math.cos(theta)
+                cy = rho * math.sin(theta)
+                # Outer filled ellipse in neon, then inner bore in dark fill.
+                if t_ell > 0.0:
+                    self.ax.add_patch(
+                        Ellipse(
+                            (cx, cy),
+                            width=2.0 * b_out,
+                            height=2.0 * a_out,
+                            angle=deg,
+                            facecolor=neon,
+                            edgecolor=neon,
+                            linewidth=0.2,
+                            antialiased=True,
+                        )
+                    )
+                    self.ax.add_patch(
+                        Ellipse(
+                            (cx, cy),
+                            width=2.0 * b_in,
+                            height=2.0 * a_in,
+                            angle=deg,
+                            facecolor=SURFACE_LOWEST,
+                            edgecolor="none",
+                        )
+                    )
+                else:
+                    self.ax.add_patch(
+                        Ellipse(
+                            (cx, cy),
+                            width=2.0 * b_out,
+                            height=2.0 * a_out,
+                            angle=deg,
+                            facecolor="none",
+                            edgecolor=neon,
+                            lw=0.9,
+                        )
+                    )
+            host_b = b_in
+            drawn += 1
+        return drawn
+
     def _refresh(self) -> None:
         result = self._result
         if result is None:
@@ -773,15 +853,25 @@ class CrossSectionCanvas(DeferredMplMixin, QWidget):
             )
         )
 
-        # Nested rings: exactly one capillary per azimuth per ring
-        # (MATLAB HARF_drawing.mlapp schematic geometry).
-        ring_centers = compute_capillary_centers(r, rings_o, rings_i, n_cap)
-        self._draw_capillary_rings(rings_o, rings_i, ring_centers)
+        # Nested rings: draw true ovoids when 3D ellipticity > 1, else circles.
+        ells = (
+            [float(a[idx]) for a in result.ellipticity_z]
+            if len(result.ellipticity_z) == len(rings_o) and len(rings_o) > 0
+            else []
+        )
+        if ells and max(ells) > 1.0005:
+            n_drawn = self._draw_elliptical_capillary_rings(
+                r, rings_o, rings_i, ells, n_cap
+            )
+        else:
+            ring_centers = compute_capillary_centers(r, rings_o, rings_i, n_cap)
+            self._draw_capillary_rings(rings_o, rings_i, ring_centers)
+            n_drawn = len(ring_centers)
 
         self._set_default_limits(max(R, r))
         self.ax.set_title(
             f"Cross-section at z = {z_mm:.2f} mm "
-            f"({n_cap} capillaries, {len(ring_centers)} nested ring(s))",
+            f"({n_cap} capillaries, {n_drawn} nested ring(s))",
             fontsize=10.5,
             fontweight="bold",
             pad=8,

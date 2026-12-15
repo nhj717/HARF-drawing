@@ -19,7 +19,6 @@ from src.models import (
     DEFAULT_D0_MM,
     DEFAULT_DC0_MM,
     CaneDrawInputs,
-    ChannelTopBC,
     InputError,
     RingSpec,
     SimulationInputs,
@@ -34,10 +33,13 @@ from src.models import (
     r_contact_radius,
 )
 from src.physics import (
+    CoupledCaneModel,
     JacketModel,
-    core_channel_conductance_factor,
+    ellipse_perimeter_ramanujan,
+    elliptical_wall_and_axes,
+    silica_wall_ir_transmittance,
+    solve_cane_coupled,
     solve_jacket,
-    tangent_annulus_conductance_factor,
 )
 from src.scaling import cane_to_stack, get_scaling_presets
 from src.solvers import run_cane_draw
@@ -324,7 +326,9 @@ def test_cane_draw_zero_surface_tension_analytical_limit() -> None:
         Pcap=(0.0,) * len(rings),
         gamma_expr="1e-12",
     )
-    res = run_cane_draw(inp, CaneDrawInputs(S_stack_target=5.0))
+    res = run_cane_draw(
+        inp, CaneDrawInputs(S_stack_target=5.0, enable_3d_compensation=False)
+    )
     assert res.ok
     assert np.isclose(res.S_stack, 5.0, rtol=1e-6)
     assert np.isclose(res.S_ie_st, 1.0, rtol=1e-6)
@@ -333,24 +337,29 @@ def test_cane_draw_zero_surface_tension_analytical_limit() -> None:
     assert np.isclose(res.ID_c, stack.ID_stack / 5.0, rtol=1e-6)
 
 
-def test_top_blocked_conductance_and_sealed_cane_invariants() -> None:
-    """Conductance analytical limits + sealed/blocked cane draw without warnings."""
-    k = 0.9999
-    phi_t = tangent_annulus_conductance_factor(k)
-    phi_c = 1.0 - k**4 - (1.0 - k**2) ** 2 / np.log(1.0 / k)
-    assert tangent_annulus_conductance_factor(0.0) == 1.0
-    assert np.isclose(phi_t / phi_c, 2.5, rtol=1e-3)
+def test_two_zone_cane_analytical_limits_and_conservation() -> None:
+    """Closed-form analytical anchors and conservation for 3D-compensated cane."""
+    # Analytical limits for IR transmittance and Ramanujan ellipse geometry.
+    assert np.isclose(
+        silica_wall_ir_transmittance(0.0, R_fresnel=0.0), 1.0, rtol=1e-12
+    )
+    assert 0.45 < silica_wall_ir_transmittance(1e-3) < 0.60
+    assert np.isclose(
+        ellipse_perimeter_ramanujan(2.5e-3, 2.5e-3),
+        2.0 * math.pi * 2.5e-3,
+        rtol=1e-12,
+    )
+    a_in, b_in, t_ell, a_out, b_out = elliptical_wall_and_axes(
+        2.25e-3, 2.1375e-3, 1.0
+    )
+    assert np.isclose(t_ell, 2.25e-3 - 2.1375e-3, rtol=1e-12)
+    assert np.isclose(a_in, b_in, rtol=1e-12)
+    assert np.isclose(a_out, b_out, rtol=1e-12)
 
-    a_free, r_eff4 = core_channel_conductance_factor(0.01, 0.0, 6)
-    assert np.isclose(a_free, np.pi * 0.01**2, rtol=1e-12)
-    assert np.isclose(r_eff4, 0.01**4, rtol=1e-12)
-
+    # CoupledCaneModel ablated to 1D slender/isothermal matches JacketModel.
     preset = get_scaling_presets()[1]
     stack = cane_to_stack(
-        preset.cane,
-        S_ie_st=1.0,
-        S_ce_st=(1.0, 1.0),
-        S_stack=5.0,
+        preset.cane, S_ie_st=1.0, S_ce_st=(1.0, 1.0), S_stack=5.0
     )
     inp = SimulationInputs(
         r0=stack.ID_stack / 2.0,
@@ -362,35 +371,50 @@ def test_top_blocked_conductance_and_sealed_cane_invariants() -> None:
         n_capillaries=stack.n_cap,
         w0=mm_per_min_to_m_per_s(4.0),
         tension=grams_to_newtons(84.0),
+        Tmax_C=1860.0,
         Pcore=0.0,
         Pcap=(0.0, 0.0),
     )
-    res_seal = run_cane_draw(
+    mats = MaterialSet.build(inp)
+    j_run = solve_jacket(JacketModel(inp, mats), 0.90, rtol=1e-9)
+    c_mod = CoupledCaneModel(
         inp,
-        CaneDrawInputs(
-            S_stack_target=5.0,
-            core_bc=ChannelTopBC.BOTH_SEALED,
-            cap_bc=ChannelTopBC.BOTH_SEALED,
-        ),
-        dz=1e-4,
+        mats,
+        enable_load_share=False,
+        enable_shielding=False,
+        enable_nonslender_curv=False,
     )
-    assert res_seal.ok and res_seal.result is not None and res_seal.result.finite()
-    assert np.isclose(res_seal.S_ie_st, 1.0, rtol=1e-6)
-    assert all(np.isclose(s, 1.0, rtol=1e-6) for s in res_seal.S_ce_st)
+    c_run = solve_cane_coupled(c_mod, 0.90, rtol=1e-9)
+    assert j_run.ok and c_run.ok
+    assert np.allclose(c_run.y_end[:4], j_run.y_end, rtol=1e-6)
 
-    res_blk = run_cane_draw(
+    # Full 2-ring Two-Zone Non-Slender solve: conservation + nested ordering.
+    res = run_cane_draw(
         inp,
-        CaneDrawInputs(
-            S_stack_target=5.0,
-            core_bc=ChannelTopBC.TOP_BLOCKED,
-            cap_bc=ChannelTopBC.TOP_BLOCKED,
-            L_cane=1.0,
-        ),
+        CaneDrawInputs(S_stack_target=5.0, enable_3d_compensation=True),
         dz=1e-4,
     )
-    assert res_blk.ok and res_blk.result is not None and res_blk.result.finite()
-    assert res_blk.P_core_0 > 0.0
-    assert all(
-        p0 > pL >= 0.0
-        for p0, pL in zip(res_blk.P_cap_0, res_blk.P_cap_L, strict=True)
+    assert res.ok and res.result is not None and res.result.finite()
+    assert np.isclose(res.S_stack, 5.0, rtol=1e-4)
+    # Exact silica area conservation on jacket and both nested rings.
+    assert np.isclose(
+        (res.OD_c**2 - res.ID_c**2) * res.S_stack**2,
+        stack.OD_stack**2 - stack.ID_stack**2,
+        rtol=1e-5,
     )
+    for i, ring in enumerate(inp.rings):
+        Rc_end = float(res.result.Rc[i][-1])
+        rc_end = float(res.result.rc[i][-1])
+        assert np.isclose(
+            (Rc_end**2 - rc_end**2) * res.S_stack**2,
+            ring.Rc0**2 - ring.rc0**2,
+            rtol=1e-5,
+        )
+        # Boundary velocities match w0 and Vf identically.
+        assert np.isclose(res.result.w_cap_z[i][0], inp.w0, rtol=1e-6)
+        assert np.isclose(
+            res.result.w_cap_z[i][-1], res.result.w[-1], rtol=1e-6
+        )
+    # Nested radiative cooling & ovoid ordering: T_c2 <= T_c1 < T_J, 1 <= e2 < e1.
+    assert res.dT_cap_neck_K[1] <= res.dT_cap_neck_K[0] < 0.0
+    assert 1.0 <= res.ellipticity[1] < res.ellipticity[0]

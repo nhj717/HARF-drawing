@@ -33,19 +33,18 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 __all__ = [
+    "DEFAULT_CANE_C_SQUEEZE",
+    "DEFAULT_CANE_ENABLE_3D",
     "DEFAULT_CANE_FEED_MM_MIN",
-    "DEFAULT_CANE_L_CANE_M",
+    "DEFAULT_CANE_F_ENCLOSURE",
     "DEFAULT_CANE_S_STACK",
     "DEFAULT_CANE_TENSION_G",
     "DEFAULT_CANE_TMAX_MAX_C",
     "DEFAULT_CANE_TMAX_MIN_C",
-    "DEFAULT_P_ATM_PA",
-    "DEFAULT_T_ROOM_K",
     "CaneDrawInputs",
     "CaneDrawResult",
     "CaneSweepInputs",
     "CaneSweepResult",
-    "ChannelTopBC",
     "DerivedTargets",
     "FailureDiagnostics",
     "InputError",
@@ -234,19 +233,11 @@ DEFAULT_CANE_FEED_MM_MIN = 4.0
 DEFAULT_CANE_TENSION_G = 84.0
 DEFAULT_CANE_TMAX_MIN_C = 1650.0
 DEFAULT_CANE_TMAX_MAX_C = 2200.0
-DEFAULT_CANE_L_CANE_M = 1.0
-DEFAULT_P_ATM_PA = 101325.0
-DEFAULT_T_ROOM_K = 293.15
+DEFAULT_CANE_ENABLE_3D = True
+DEFAULT_CANE_F_ENCLOSURE = 0.90
+DEFAULT_CANE_C_SQUEEZE = 1.0
 
 MAX_NESTED_RINGS = 3
-
-
-class ChannelTopBC(enum.Enum):
-    """Top-end gas boundary condition for Stage-1 cane drawing channels."""
-
-    OPEN = "open"
-    TOP_BLOCKED = "top_blocked"
-    BOTH_SEALED = "both_sealed"
 
 
 # --------------------------------------------------------------------------
@@ -471,14 +462,22 @@ def _check_finite_scalar(name: str, value: object) -> float:
 
 @dataclass(frozen=True)
 class CaneDrawInputs:
-    """Target draw-down, temperature window, and top-end gas BCs for cane draw."""
+    """Target draw-down, temperature window, and 3D compensation for cane draw.
+
+    Stage-1 stack-to-cane drawing runs at pure atmospheric pressure
+    (``P_core = P_cap = 0 Pa``).  When ``enable_3d_compensation`` is True,
+    the solver activates the Two-Zone Non-Slender model (total-glass tension
+    load sharing, chained radiative shielding ``T_{c,i}(z)``, Schultz-Davis
+    ``O(eps^2)`` radial axial-velocity split ``w_{c,i}(z)``, and transverse
+    ovoid/ellipticity evolution ``e_i(z)``).
+    """
 
     S_stack_target: float = DEFAULT_CANE_S_STACK
     Tmax_min_C: float = DEFAULT_CANE_TMAX_MIN_C
     Tmax_max_C: float = DEFAULT_CANE_TMAX_MAX_C
-    core_bc: ChannelTopBC = ChannelTopBC.OPEN
-    cap_bc: ChannelTopBC = ChannelTopBC.OPEN
-    L_cane: float = DEFAULT_CANE_L_CANE_M
+    enable_3d_compensation: bool = DEFAULT_CANE_ENABLE_3D
+    f_enclosure: float = DEFAULT_CANE_F_ENCLOSURE
+    c_squeeze: float = DEFAULT_CANE_C_SQUEEZE
 
     def validate(self) -> None:
         """Raise :class:`InputError` on invalid cane-draw config."""
@@ -498,19 +497,22 @@ class CaneDrawInputs:
                 f"Tmax_max_C must exceed Tmax_min_C "
                 f"(got [{t_min}, {t_max}] C)."
             )
-        if not isinstance(self.core_bc, ChannelTopBC):
+        if not isinstance(self.enable_3d_compensation, bool):
             raise InputError(
-                f"core_bc must be a ChannelTopBC (got {self.core_bc!r})."
+                "enable_3d_compensation must be a bool "
+                f"(got {type(self.enable_3d_compensation).__name__})."
             )
-        if not isinstance(self.cap_bc, ChannelTopBC):
+        f_enc = _check_finite_scalar("f_enclosure", self.f_enclosure)
+        if not 0.0 <= f_enc <= 1.0:
             raise InputError(
-                f"cap_bc must be a ChannelTopBC (got {self.cap_bc!r})."
+                f"Enclosure view factor f_enclosure must be in [0, 1] "
+                f"(got {f_enc})."
             )
-        l_cane = _check_finite_scalar("L_cane", self.L_cane)
-        if l_cane < 0.0:
+        c_sq = _check_finite_scalar("c_squeeze", self.c_squeeze)
+        if not 0.0 <= c_sq <= 5.0:
             raise InputError(
-                f"Hanging cane length L_cane must be non-negative "
-                f"(got {l_cane} m)."
+                f"Squeezing coefficient c_squeeze must be in [0, 5] "
+                f"(got {c_sq})."
             )
 
 
@@ -800,8 +802,9 @@ class SimulationResult:
     tau0: float = 0.0
     diagnostics: FailureDiagnostics | None = None
     elapsed_s: float = 0.0
-    P_core_z: np.ndarray | None = None
-    P_cap_z: tuple[np.ndarray, ...] = ()
+    T_cap_z: tuple[np.ndarray, ...] = ()
+    w_cap_z: tuple[np.ndarray, ...] = ()
+    ellipticity_z: tuple[np.ndarray, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -852,9 +855,9 @@ class SimulationResult:
         arrays = [self.z, self.tau, self.w, self.T, self.Ta, self.R, self.r]
         arrays.extend(self.Rc)
         arrays.extend(self.rc)
-        if self.P_core_z is not None:
-            arrays.append(self.P_core_z)
-        arrays.extend(self.P_cap_z)
+        arrays.extend(self.T_cap_z)
+        arrays.extend(self.w_cap_z)
+        arrays.extend(self.ellipticity_z)
         return all(np.all(np.isfinite(a)) for a in arrays)
 
 
@@ -889,7 +892,7 @@ class OptimizationResult:
 
 @dataclass
 class CaneDrawResult:
-    """Outcome of a 1D ambient-pressure cane draw temperature solve."""
+    """Outcome of a Stage-1 ambient-pressure cane draw temperature solve."""
 
     status: SimulationStatus
     S_stack_target: float
@@ -898,10 +901,16 @@ class CaneDrawResult:
     S_stack: float = math.nan
     S_ie_st: float = math.nan
     S_ce_st: tuple[float, ...] = ()
-    P_core_0: float = 0.0
-    P_core_L: float = 0.0
-    P_cap_0: tuple[float, ...] = ()
-    P_cap_L: tuple[float, ...] = ()
+    enable_3d_compensation: bool = False
+    slenderness_eps: float = math.nan
+    max_neck_slope: float = math.nan
+    dT_cap_neck_K: tuple[float, ...] = ()
+    max_dw_cap_rel: tuple[float, ...] = ()
+    ellipticity: tuple[float, ...] = ()
+    t_c_ell: tuple[float, ...] = ()
+    D_core_c_ell: float = math.nan
+    max_azimuthal_contact: float | None = None
+    max_nested_radial_ratio: tuple[float, ...] = ()
     result: SimulationResult | None = None
     message: str = ""
     advice: str = ""
@@ -930,27 +939,41 @@ class CaneDrawResult:
 
     @property
     def D_core_c(self) -> float:
-        """Final cane core diameter [m]."""
+        """Final circular cane core diameter [m]."""
         if not self._has_traj():
             return math.nan
         return float(self.result.D_core[-1])
 
     @property
+    def effective_D_core_c(self) -> float:
+        """Active-model core diameter (elliptical radial clearance when 3D)."""
+        if self.enable_3d_compensation and math.isfinite(self.D_core_c_ell):
+            return float(self.D_core_c_ell)
+        return self.D_core_c
+
+    @property
     def d_c(self) -> tuple[float, ...]:
-        """Final cane capillary bore diameters [m]."""
+        """Final equal-area cane capillary bore diameters [m]."""
         if not self._has_traj() or not self.result.rc:
             return ()
         return tuple(float(2.0 * rc[-1]) for rc in self.result.rc)
 
     @property
     def t_c(self) -> tuple[float, ...]:
-        """Final cane capillary wall thicknesses [m]."""
+        """Final circular cane capillary wall thicknesses [m]."""
         if not self._has_traj() or not self.result.Rc or not self.result.rc:
             return ()
         return tuple(
             float(Rc[-1] - rc[-1])
             for Rc, rc in zip(self.result.Rc, self.result.rc, strict=True)
         )
+
+    @property
+    def effective_t_c(self) -> tuple[float, ...]:
+        """Active-model capillary wall thicknesses (elliptical when 3D)."""
+        if self.enable_3d_compensation and self.t_c_ell:
+            return self.t_c_ell
+        return self.t_c
 
 
 @dataclass

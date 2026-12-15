@@ -34,13 +34,14 @@ from app.theme import (
 )
 from app.widgets._mpl_base import DeferredMplMixin, cleanup_mpl_canvas
 from src.expressions import CompiledExpression, ExpressionError
-from src.models import SimulationResult, pa_to_mbar
+from src.models import SimulationResult
+from src.physics import elliptical_wall_and_axes
 from src.solvers import compute_cane_scaling_profiles
 
 __all__ = [
     "AXIAL_VIEWS",
     "CANE_AXIAL_VIEWS",
-    "INTERNAL_PRESSURES_VIEW",
+    "FLOW_3D_DIAGNOSTICS_VIEW",
     "SCALING_FACTORS_VIEW",
     "SCHEMATIC_VIEW",
     "S_STACK_VIEW",
@@ -54,7 +55,7 @@ TEMPERATURE_VIEW = "Temperature (°C)"
 TENSION_VIEW = "Draw tension (g)"
 SCALING_FACTORS_VIEW = "Scaling factors S_ie,st & S_ce,st"
 S_STACK_VIEW = "Draw-down ratio S_stack(z)"
-INTERNAL_PRESSURES_VIEW = "Internal pressures p(z) (mbar)"
+FLOW_3D_DIAGNOSTICS_VIEW = "3D flow diagnostics (dT, dw/w, e)"
 
 AXIAL_VIEWS: tuple[str, ...] = (
     "Velocity V (m/min)",
@@ -74,7 +75,7 @@ AXIAL_VIEWS: tuple[str, ...] = (
 CANE_AXIAL_VIEWS: tuple[str, ...] = (
     SCALING_FACTORS_VIEW,
     S_STACK_VIEW,
-    INTERNAL_PRESSURES_VIEW,
+    FLOW_3D_DIAGNOSTICS_VIEW,
     "Velocity V (m/min)",
     "Stack/Cane OD (mm)",
     "Stack/Cane ID (mm)",
@@ -167,7 +168,7 @@ class PlotCanvas(DeferredMplMixin, QWidget):
 
     # -- cursor ---------------------------------------------------------
     def _on_motion(self, event) -> None:
-        if event.inaxes is not self.ax:
+        if event.inaxes not in self.figure.axes:
             return
         x, y = event.xdata, event.ydata
         if x is None or y is None or not np.isfinite([x, y]).all():
@@ -175,8 +176,17 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         self.cursor_label.setText(f"x = {x:.6g}, y = {y:.6g}")
 
     # -- theme -----------------------------------------------------------
+    def _ensure_single_axes(self) -> None:
+        """Restore a single default axes after multi-subplot diagnostic views."""
+        if len(self.figure.axes) != 1 or self.figure.axes[0] is not self.ax:
+            self.figure.clear()
+            self.ax = self.figure.add_subplot(111)
+            self.figure.subplots_adjust(
+                left=0.11, right=0.97, top=0.91, bottom=0.10
+            )
+
     def _apply_theme(self) -> None:
-        style_dark_figure(self.figure, [self.ax])
+        style_dark_figure(self.figure, list(self.figure.axes))
 
     # -- generic drawing --------------------------------------------------
     def clear(self, message: str = "") -> None:
@@ -184,6 +194,7 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         if self._last_plot_key == key:
             self._finish_render()
             return
+        self._ensure_single_axes()
         self.ax.clear()
         if message:
             self.ax.text(
@@ -218,6 +229,7 @@ class PlotCanvas(DeferredMplMixin, QWidget):
         if finalize and self._last_plot_key == key:
             self._finish_render()
             return True
+        self._ensure_single_axes()
         self.ax.clear()
         if x is None or len(x) == 0:
             self.clear("No data available for this view.")
@@ -456,48 +468,68 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 "Draw-down ratio S_stack", title=view,
                 styles=[dict(CURVE_JACKET)], finalize=False,
             )
-        elif view == INTERNAL_PRESSURES_VIEW:
-            p_core = (
-                np.asarray(result.P_core_z, dtype=float)
-                if result.P_core_z is not None
-                and len(result.P_core_z) == len(z_mm)
-                else np.full_like(
-                    z_mm, float(result.inputs.Pcore), dtype=float
-                )
+        elif view == FLOW_3D_DIAGNOSTICS_VIEW:
+            self.figure.clear()
+            axes = list(self.figure.subplots(3, 1, sharex=True))
+            self.ax = axes[0]
+            self.figure.subplots_adjust(
+                left=0.13, right=0.97, top=0.92, bottom=0.09, hspace=0.28
             )
-            curves = [(pa_to_mbar(p_core), "Core p_core(z)")]
-            styles = [dict(CURVE_JACKET)]
-            for i in range(result.inputs.nb_nested):
-                if (
-                    i < len(result.P_cap_z)
-                    and len(result.P_cap_z[i]) == len(z_mm)
-                ):
-                    p_i = np.asarray(result.P_cap_z[i], dtype=float)
-                elif i < len(result.inputs.Pcap):
-                    p_i = np.full_like(
-                        z_mm, float(result.inputs.Pcap[i]), dtype=float
-                    )
-                else:
-                    p_i = np.zeros_like(z_mm, dtype=float)
-                curves.append(
-                    (pa_to_mbar(p_i), f"Cap #{i + 1} p_cap,{i + 1}(z)")
+            nb = result.inputs.nb_nested
+            w_bar = np.maximum(np.asarray(result.w, dtype=float), 1e-15)
+            t_j = np.asarray(result.T, dtype=float)
+            for i in range(nb):
+                st = dict(CURVE_CAPS[i % 3])
+                lbl = f"Cap #{i + 1}"
+                dt_i = (
+                    np.asarray(result.T_cap_z[i], dtype=float) - t_j
+                    if i < len(result.T_cap_z)
+                    and len(result.T_cap_z[i]) == len(z_mm)
+                    else np.zeros_like(z_mm, dtype=float)
                 )
-                styles.append(dict(CURVE_CAPS[i % 3]))
-            if not self.plot_curves(
-                z_mm,
-                curves,
-                "z (mm)",
-                "Gauge pressure (mbar)",
-                title=view,
-                styles=styles,
-                finalize=False,
-            ):
-                return
-            y_hi = max(float(np.max(c[0])) for c in curves if len(c[0]))
-            y_lo = min(float(np.min(c[0])) for c in curves if len(c[0]))
-            if y_hi > y_lo:
-                span = y_hi - y_lo
-                self.ax.set_ylim(y_lo - 0.05 * span, y_hi + 0.45 * span)
+                dw_i = (
+                    (np.asarray(result.w_cap_z[i], dtype=float) - w_bar)
+                    / w_bar
+                    * 100.0
+                    if i < len(result.w_cap_z)
+                    and len(result.w_cap_z[i]) == len(z_mm)
+                    else np.zeros_like(z_mm, dtype=float)
+                )
+                ell_i = (
+                    np.asarray(result.ellipticity_z[i], dtype=float)
+                    if i < len(result.ellipticity_z)
+                    and len(result.ellipticity_z[i]) == len(z_mm)
+                    else np.ones_like(z_mm, dtype=float)
+                )
+                axes[0].plot(z_mm, dt_i, label=lbl, **st)
+                axes[1].plot(z_mm, dw_i, label=lbl, **st)
+                axes[2].plot(z_mm, ell_i, label=lbl, **st)
+            axes[0].axhline(
+                0.0, color="#64748b", linestyle=":", lw=0.9, alpha=0.8
+            )
+            axes[1].axhline(
+                0.0, color="#64748b", linestyle=":", lw=0.9, alpha=0.8
+            )
+            axes[2].axhline(
+                1.0, color="#64748b", linestyle="--", lw=0.9, alpha=0.8
+            )
+            axes[0].set_title(view)
+            axes[0].set_ylabel("dT_cap (K)")
+            axes[1].set_ylabel("dw / w (%)")
+            axes[2].set_ylabel("Ovoid a/b")
+            axes[2].set_xlabel("z (mm)")
+            for ax_i in axes:
+                if partial:
+                    ax_i.axvline(
+                        result.z_end * 1e3,
+                        color="#ff5252",
+                        linestyle="--",
+                        alpha=0.8,
+                    )
+                ax_i.legend(fontsize=7.5, loc="best")
+            self._apply_theme()
+            self._commit_render(key)
+            return
         elif view.startswith("Velocity"):
             self.plot_curves(
                 z_mm, [(result.w * 60.0, "w(z)")],
@@ -572,7 +604,14 @@ class PlotCanvas(DeferredMplMixin, QWidget):
             for i in range(len(result.Rc)):
                 ro, ri = _has("Rc", i), _has("rc", i)
                 if ro is not None and ri is not None:
-                    curves.append(((ro - ri) * 1e3, f"t{i + 1}(z)"))
+                    ell_i = _has("ellipticity_z", i)
+                    if ell_i is not None and float(np.max(ell_i)) > 1.0005:
+                        _, _, t_arr, _, _ = elliptical_wall_and_axes(
+                            ro, ri, ell_i
+                        )
+                        curves.append((t_arr * 1e3, f"t{i + 1}(z) ellip."))
+                    else:
+                        curves.append(((ro - ri) * 1e3, f"t{i + 1}(z)"))
                     styles.append(dict(CURVE_CAPS[i % 3]))
             if not self.plot_curves(
                 z_mm, curves, "z (mm)", "wall t (mm)", title=view,
@@ -596,8 +635,22 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 styles=styles, finalize=False,
             )
         elif view.startswith("Core diameter Dcore (mm)"):
+            ell0 = _has("ellipticity_z", 0)
+            ro0, ri0 = _has("Rc", 0), _has("rc", 0)
+            if (
+                ell0 is not None
+                and ro0 is not None
+                and ri0 is not None
+                and float(np.max(ell0)) > 1.0005
+            ):
+                _, _, _, _, b_out0 = elliptical_wall_and_axes(ro0, ri0, ell0)
+                d_core_arr = 2.0 * (result.r - 2.0 * b_out0)
+                lbl_c = "Dcore(z) ellip."
+            else:
+                d_core_arr = result.D_core
+                lbl_c = "Dcore(z)"
             self.plot_curves(
-                z_mm, [(result.D_core * 1e3, "Dcore(z)")],
+                z_mm, [(d_core_arr * 1e3, lbl_c)],
                 "z (mm)", "Dcore (mm)", title=view,
                 styles=[dict(CURVE_JACKET)], finalize=False,
             )
@@ -624,14 +677,27 @@ class PlotCanvas(DeferredMplMixin, QWidget):
                 title=view, styles=styles, finalize=False,
             )
         elif view.startswith("Temperature"):
+            curves_t: list[tuple[np.ndarray, str]] = [
+                (result.T - 273.15, "Jacket T" if cane_mode else "Preform T"),
+                (result.Ta - 273.15, "Furnace Ta"),
+            ]
+            styles_t: list[dict] = [
+                dict(CURVE_JACKET),
+                {"color": "#94a3b8", "linestyle": ":", "linewidth": 1.4}
+                if (cane_mode and len(result.T_cap_z) > 0)
+                else dict(CURVE_CAPS[0]),
+            ]
+            if cane_mode:
+                for i in range(len(result.T_cap_z)):
+                    tc_i = _has("T_cap_z", i)
+                    if tc_i is not None:
+                        curves_t.append((tc_i - 273.15, f"Cap #{i + 1} T"))
+                        styles_t.append(dict(CURVE_CAPS[i % 3]))
             self.plot_curves(
                 z_mm,
-                [
-                    (result.T - 273.15, "Preform T"),
-                    (result.Ta - 273.15, "Furnace Ta"),
-                ],
+                curves_t,
                 "z (mm)", "T (°C)", title=view,
-                styles=[dict(CURVE_JACKET), dict(CURVE_CAPS[0])],
+                styles=styles_t,
                 finalize=False,
             )
         elif view.startswith("Draw tension"):
@@ -681,8 +747,15 @@ class PlotCanvas(DeferredMplMixin, QWidget):
             if result.Rc and len(result.Rc[0]):
                 labels.append(f"Dc1 = {2.0 * result.Rc[0][-1] * 1e3:.3f} mm")
             if result.Rc and result.rc and len(result.Rc[0]) and len(result.rc[0]):
-                t1_mm = (result.Rc[0][-1] - result.rc[0][-1]) * 1e3
-                labels.append(f"t1 = {t1_mm:.4f} mm")
+                if result.ellipticity_z and len(result.ellipticity_z[0]):
+                    e1 = float(result.ellipticity_z[0][-1])
+                    _, _, t1_m, _, _ = elliptical_wall_and_axes(
+                        float(result.Rc[0][-1]), float(result.rc[0][-1]), e1
+                    )
+                    labels.append(f"t1 = {t1_m * 1e3:.4f} mm (a/b={e1:.2f})")
+                else:
+                    t1_mm = (result.Rc[0][-1] - result.rc[0][-1]) * 1e3
+                    labels.append(f"t1 = {t1_mm:.4f} mm")
             if len(result.tau):
                 labels.append(f"tau_f = {result.tau[-1] / g * 1000.0:.2f} g")
             labels.append(f"S_stack = {s_st[-1]:.3f}")
@@ -713,9 +786,10 @@ class PlotCanvas(DeferredMplMixin, QWidget):
             self.ax.plot([], [], lw=0.0, label=text)
 
     def has_finite_data(self) -> bool:
-        """True when the axes hold at least one line with finite points."""
-        for line in self.ax.get_lines():
-            xy = line.get_xydata()
-            if len(xy) and np.isfinite(xy).all():
-                return True
+        """True when any axes hold at least one line with finite points."""
+        for ax_i in self.figure.axes:
+            for line in ax_i.get_lines():
+                xy = line.get_xydata()
+                if len(xy) and np.isfinite(xy).all():
+                    return True
         return False

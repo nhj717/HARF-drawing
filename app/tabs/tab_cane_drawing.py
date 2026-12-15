@@ -1,15 +1,15 @@
-"""Tab 7: Minimal stack-to-cane drawing solver with selectable top-end BCs.
+"""Tab 7: Minimal ambient-pressure stack-to-cane drawing solver.
 
-Models direct Stage-1 straight drawing of a stacking tube plus nested
-capillaries (no outer jacket tube, no active gas pressure feed) with
-selectable top-end gas boundary conditions for the central core and the
-nested capillaries (``Open``, ``Top blocked``, or ``Both ends sealed``).
-Solves the furnace temperature ``Tmax*`` (and self-generated internal
-pressures) to hit a target draw-down ratio ``S_stack`` at fixed draw
-tension and feed speed, reports emergent scaling factors
-``(S_ie,st, S_ce,st,i)`` and predicted cane dimensions in mm, renders
-axial views using the same single-panel plotting scheme as the
-Optimization tab, and bridges bidirectionally with ``Cane & Stack``.
+Models direct Stage-1 straight drawing of a stacking tube plus 1-3 nested
+capillary rings at atmospheric pressure (no outer jacket tube, no active gas
+pressure feed), with a toggleable Two-Zone Non-Slender (3D-compensated) model
+accounting for total-glass load sharing, chained radiative shielding,
+Schultz-Davis radial axial-velocity split, and ovoid capillary deformation.
+Solves the furnace temperature ``Tmax*`` to hit a target draw-down ratio
+``S_stack`` at fixed draw tension [g] and feed speed, reports emergent scaling
+factors ``(S_ie,st, S_ce,st,i)`` and predicted cane dimensions in mm, renders
+axial views using the same single-panel plotting scheme as the Optimization
+tab, and bridges bidirectionally with ``Cane & Stack``.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import math
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
+    QCheckBox,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -55,8 +55,8 @@ from app.widgets.validators import (
 )
 from app.workers import CaneDrawWorker
 from src.models import (
+    DEFAULT_CANE_ENABLE_3D,
     DEFAULT_CANE_FEED_MM_MIN,
-    DEFAULT_CANE_L_CANE_M,
     DEFAULT_CANE_S_STACK,
     DEFAULT_CANE_TENSION_G,
     DEFAULT_CANE_TMAX_MAX_C,
@@ -64,30 +64,17 @@ from src.models import (
     MAX_NESTED_RINGS,
     CaneDrawInputs,
     CaneDrawResult,
-    ChannelTopBC,
     SimulationInputs,
     grams_to_newtons,
     m_per_s_to_m_per_min,
     m_to_mm,
     mm_per_min_to_m_per_s,
     mm_to_m,
-    pa_to_mbar,
     r_contact_radius,
 )
 from src.scaling import StackGeometry, cane_to_stack, get_scaling_presets
 
 __all__ = ["CaneDrawingTab"]
-
-_CORE_BC_OPTIONS: tuple[tuple[str, ChannelTopBC], ...] = (
-    ("Open (ambient, P = 0)", ChannelTopBC.OPEN),
-    ("Top blocked (open bottom)", ChannelTopBC.TOP_BLOCKED),
-    ("Both ends sealed (S_ie = 1)", ChannelTopBC.BOTH_SEALED),
-)
-_CAP_BC_OPTIONS: tuple[tuple[str, ChannelTopBC], ...] = (
-    ("Open (ambient, P = 0)", ChannelTopBC.OPEN),
-    ("Top blocked (open bottom)", ChannelTopBC.TOP_BLOCKED),
-    ("Both ends sealed (S_ce = 1)", ChannelTopBC.BOTH_SEALED),
-)
 
 
 def _fmt_num(val: float | None, fmt: str = ".4g") -> str:
@@ -232,28 +219,18 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
             DEFAULT_CANE_TMAX_MAX_C, 0.0, 5000.0,
             tooltip="Upper furnace Tmax search bound [C].",
         )
-        self.coreBcCombo = QComboBox()
-        for label, bc in _CORE_BC_OPTIONS:
-            self.coreBcCombo.addItem(label, bc)
-        self.coreBcCombo.setToolTip(
-            "Top-end gas boundary condition of the stacking tube central core."
+        self.enable3dCheck = QCheckBox("3D non-slender && thermal shielding")
+        self.enable3dCheck.setChecked(DEFAULT_CANE_ENABLE_3D)
+        self.enable3dCheck.setToolTip(
+            "Enable Two-Zone Non-Slender compensation: total-glass tension "
+            "load sharing, chained radiative shielding T_c,i(z), "
+            "Schultz-Davis O(eps^2) radial velocity split w_c,i(z), and "
+            "transverse ovoid capillary deformation e_i(z)."
         )
-        self.capBcCombo = QComboBox()
-        for label, bc in _CAP_BC_OPTIONS:
-            self.capBcCombo.addItem(label, bc)
-        self.capBcCombo.setToolTip(
-            "Top-end gas boundary condition shared across all nested "
-            "capillary rings."
+        self.ambientNoteLabel = QLabel(
+            "Ambient straight draw (P = 0 mbar; no outer jacket). "
+            "Furnace profile & silica laws inherited from Tabs 1-3."
         )
-        self.lCaneLabel = QLabel("Hanging cane L_cane [m]")
-        self.lCaneEdit = make_double_edit(
-            DEFAULT_CANE_L_CANE_M, 0.0, 1e3,
-            tooltip=(
-                "Hanging cane length L_cane [m] below the furnace exit "
-                "(used when core or capillaries are Top blocked)."
-            ),
-        )
-        self.ambientNoteLabel = QLabel("")
         self.ambientNoteLabel.setWordWrap(True)
         self.ambientNoteLabel.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 11px;"
@@ -266,9 +243,7 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
         pform.addRow("Feed speed w0 [mm/min]", self.feedSpeedEdit)
         pform.addRow("Tmax min [C]", self.tmaxMinEdit)
         pform.addRow("Tmax max [C]", self.tmaxMaxEdit)
-        pform.addRow("Core top end", self.coreBcCombo)
-        pform.addRow("Capillaries top end", self.capBcCombo)
-        pform.addRow(self.lCaneLabel, self.lCaneEdit)
+        pform.addRow(self.enable3dCheck)
         pform.addRow(self.ambientNoteLabel)
 
         # -- run controls ---------------------------------------------------
@@ -335,8 +310,7 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
         # -- signal wiring --------------------------------------------------
         self.ncapSpinBox.valueChanged.connect(self._on_geometry_edited)
         self.nestedSpinBox.valueChanged.connect(self._on_nested_changed)
-        self.coreBcCombo.currentIndexChanged.connect(self._on_bc_changed)
-        self.capBcCombo.currentIndexChanged.connect(self._on_bc_changed)
+        self.enable3dCheck.toggled.connect(self._emit_state_changed)
         for edit in (
             self.odStackEdit,
             self.idStackEdit,
@@ -347,12 +321,10 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
             self.feedSpeedEdit,
             self.tmaxMinEdit,
             self.tmaxMaxEdit,
-            self.lCaneEdit,
         ):
             edit.textChanged.connect(self._on_geometry_edited)
 
         self._apply_nested_gating()
-        self._apply_bc_gating()
         self._update_badges()
         self._on_view_changed(self.viewCombo.currentText())
         self._restoring = False
@@ -364,17 +336,18 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
         self.kpiVf = ValueReadout("m/min")
         self.kpiSStack = ValueReadout("")
         self.kpiSie = ValueReadout("")
-        self.kpiPcore0 = ValueReadout("mbar")
+        self.kpiEps = ValueReadout("")
+        self.kpiDtCap1 = ValueReadout("K")
         self.kpiSce = [ValueReadout("") for _ in range(MAX_NESTED_RINGS)]
-        self.kpiPcap0 = [ValueReadout("mbar") for _ in range(MAX_NESTED_RINGS)]
+        self.kpiEll = [ValueReadout("") for _ in range(MAX_NESTED_RINGS)]
         self.kpiOdc = ValueReadout("mm")
         self.kpiIdc = ValueReadout("mm")
         self.kpiDcoreC = ValueReadout("mm")
         self.kpiDc = [ValueReadout("mm") for _ in range(MAX_NESTED_RINGS)]
         self.kpiTc = [ValueReadout("mm") for _ in range(MAX_NESTED_RINGS)]
         self.maxContactBadge = RatioBadge(
-            "max Rc1 / Rcontact",
-            "Maximum axial Rc1/Rcontact during the cane draw.",
+            "max a_out,1 / Rcontact",
+            "Maximum axial capillary outer contact ratio during cane draw.",
         )
 
         rows: list[tuple[str, ValueReadout]] = [
@@ -382,14 +355,15 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
             ("Vf [m/min]", self.kpiVf),
             ("S_stack", self.kpiSStack),
             ("S_ie,st", self.kpiSie),
-            ("p_core [mbar]", self.kpiPcore0),
+            ("eps (R0/L_n)", self.kpiEps),
+            ("dT_cap,1 [K]", self.kpiDtCap1),
             ("OD_c [mm]", self.kpiOdc),
             ("ID_c [mm]", self.kpiIdc),
             ("D_core,c [mm]", self.kpiDcoreC),
         ]
         for i in range(MAX_NESTED_RINGS):
             rows.append((f"S_ce,st,{i + 1}", self.kpiSce[i]))
-            rows.append((f"p_cap,{i + 1} [mbar]", self.kpiPcap0[i]))
+            rows.append((f"e_{i + 1} (a/b)", self.kpiEll[i]))
             rows.append((f"d_c,{i + 1} [mm]", self.kpiDc[i]))
             rows.append((f"t_c,{i + 1} [mm]", self.kpiTc[i]))
 
@@ -423,38 +397,6 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
         self._update_badges()
         self._emit_state_changed()
 
-    def _on_bc_changed(self, _idx: int) -> None:
-        self._apply_bc_gating()
-        self._emit_state_changed()
-
-    def _apply_bc_gating(self) -> None:
-        core_bc = self.core_bc
-        cap_bc = self.cap_bc
-        needs_l = (
-            core_bc == ChannelTopBC.TOP_BLOCKED
-            or cap_bc == ChannelTopBC.TOP_BLOCKED
-        )
-        self.lCaneLabel.setEnabled(needs_l)
-        self.lCaneEdit.setEnabled(needs_l)
-        if core_bc == ChannelTopBC.OPEN and cap_bc == ChannelTopBC.OPEN:
-            note = (
-                "Ambient straight draw (P = 0 mbar; no outer jacket). "
-                "Furnace profile & silica laws inherited from Tabs 1-3."
-            )
-        elif needs_l:
-            note = (
-                "Top-blocked Poiseuille + thermal-expansion self-pressurization "
-                "(no active gas feed; no outer jacket). "
-                "Furnace profile & silica laws inherited from Tabs 1-3."
-            )
-        else:
-            note = (
-                "Both-ends-sealed steady equilibrium (no active gas feed; "
-                "no outer jacket). Furnace profile & silica laws inherited "
-                "from Tabs 1-3."
-            )
-        self.ambientNoteLabel.setText(note)
-
     def _apply_nested_gating(self) -> None:
         nb = self.nb_nested
         for i in range(MAX_NESTED_RINGS):
@@ -465,7 +407,7 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
             self.tstEdits[i].setEnabled(en)
             self.ringRatioBadges[i].setEnabled(en)
             self.kpiSce[i].setEnabled(en)
-            self.kpiPcap0[i].setEnabled(en)
+            self.kpiEll[i].setEnabled(en)
             self.kpiDc[i].setEnabled(en)
             self.kpiTc[i].setEnabled(en)
         for j, badge in enumerate(self.nestedBadges):
@@ -544,8 +486,9 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
     def _render_outputs(self, res: CaneDrawResult | None) -> None:
         all_cards = (
             self.kpiTmax, self.kpiVf, self.kpiSStack, self.kpiSie,
-            self.kpiPcore0, self.kpiOdc, self.kpiIdc, self.kpiDcoreC,
-            *self.kpiSce, *self.kpiPcap0, *self.kpiDc, *self.kpiTc,
+            self.kpiEps, self.kpiDtCap1, self.kpiOdc, self.kpiIdc,
+            self.kpiDcoreC, *self.kpiSce, *self.kpiEll, *self.kpiDc,
+            *self.kpiTc,
         )
         if res is None or res.result is None or len(res.result.z) == 0:
             for card in all_cards:
@@ -557,30 +500,38 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
         self.kpiVf.set_data(_fmt_num(m_per_s_to_m_per_min(sim.w[-1]), ".3f"))
         self.kpiSStack.set_data(_fmt_num(res.S_stack, ".4f"))
         self.kpiSie.set_data(_fmt_num(res.S_ie_st, ".4f"))
-        self.kpiPcore0.set_data(_fmt_num(pa_to_mbar(res.P_core_0), ".3g"))
+        self.kpiEps.set_data(_fmt_num(res.slenderness_eps, ".3f"))
+        if res.dT_cap_neck_K:
+            self.kpiDtCap1.set_data(_fmt_num(res.dT_cap_neck_K[0], "+.1f"))
+        else:
+            self.kpiDtCap1.reset()
         self.kpiOdc.set_data(_fmt_num(m_to_mm(res.OD_c), ".4g"))
         self.kpiIdc.set_data(_fmt_num(m_to_mm(res.ID_c), ".4g"))
-        self.kpiDcoreC.set_data(_fmt_num(m_to_mm(res.D_core_c), ".4g"))
+        self.kpiDcoreC.set_data(_fmt_num(m_to_mm(res.effective_D_core_c), ".4g"))
+        eff_tc = res.effective_t_c
         for i in range(MAX_NESTED_RINGS):
             if i < len(res.S_ce_st):
                 self.kpiSce[i].set_data(_fmt_num(res.S_ce_st[i], ".4f"))
             else:
                 self.kpiSce[i].reset()
-            if i < len(res.P_cap_0):
-                self.kpiPcap0[i].set_data(
-                    _fmt_num(pa_to_mbar(res.P_cap_0[i]), ".3g")
-                )
+            if i < len(res.ellipticity):
+                self.kpiEll[i].set_data(_fmt_num(res.ellipticity[i], ".3f"))
             else:
-                self.kpiPcap0[i].reset()
+                self.kpiEll[i].reset()
             if i < len(res.d_c):
                 self.kpiDc[i].set_data(_fmt_num(m_to_mm(res.d_c[i]), ".4g"))
             else:
                 self.kpiDc[i].reset()
-            if i < len(res.t_c):
-                self.kpiTc[i].set_data(_fmt_num(m_to_mm(res.t_c[i]), ".4g"))
+            if i < len(eff_tc):
+                self.kpiTc[i].set_data(_fmt_num(m_to_mm(eff_tc[i]), ".4g"))
             else:
                 self.kpiTc[i].reset()
-        max_rc = sim.max_rc1_over_rcontact
+        max_rc = (
+            res.max_azimuthal_contact
+            if res.enable_3d_compensation
+            and res.max_azimuthal_contact is not None
+            else sim.max_rc1_over_rcontact
+        )
         if max_rc is not None:
             self.maxContactBadge.set_ratio(max_rc, 1.0)
         else:
@@ -644,31 +595,8 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
         return int(self.nestedSpinBox.value())
 
     @property
-    def core_bc(self) -> ChannelTopBC:
-        data = self.coreBcCombo.currentData()
-        return data if isinstance(data, ChannelTopBC) else ChannelTopBC.OPEN
-
-    @property
-    def cap_bc(self) -> ChannelTopBC:
-        data = self.capBcCombo.currentData()
-        return data if isinstance(data, ChannelTopBC) else ChannelTopBC.OPEN
-
-    def set_channel_bcs(
-        self,
-        core_bc: ChannelTopBC | None = None,
-        cap_bc: ChannelTopBC | None = None,
-    ) -> None:
-        """Select core and/or capillary top-end boundary conditions."""
-        for combo, target in (
-            (self.coreBcCombo, core_bc),
-            (self.capBcCombo, cap_bc),
-        ):
-            if target is None:
-                continue
-            for idx in range(combo.count()):
-                if combo.itemData(idx) == target:
-                    combo.setCurrentIndex(idx)
-                    break
+    def enable_3d_compensation(self) -> bool:
+        return bool(self.enable3dCheck.isChecked())
 
     def to_stack_geometry(
         self,
@@ -710,9 +638,7 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
             Tmax_max_C=read_double(
                 self.tmaxMaxEdit, DEFAULT_CANE_TMAX_MAX_C
             ),
-            core_bc=self.core_bc,
-            cap_bc=self.cap_bc,
-            L_cane=read_double(self.lCaneEdit, DEFAULT_CANE_L_CANE_M),
+            enable_3d_compensation=self.enable_3d_compensation,
         )
 
     def collect_state(self) -> dict:
@@ -729,9 +655,7 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
             "feed_speed": self.feedSpeedEdit.text(),
             "tmax_min": self.tmaxMinEdit.text(),
             "tmax_max": self.tmaxMaxEdit.text(),
-            "core_bc": self.core_bc.value,
-            "cap_bc": self.cap_bc.value,
-            "l_cane": self.lCaneEdit.text(),
+            "enable_3d": self.enable_3d_compensation,
         }
 
     def apply_state(self, state: dict) -> None:
@@ -746,8 +670,7 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
                     self.odStackEdit, self.idStackEdit,
                     *self.dstEdits, *self.tstEdits,
                     self.sStackEdit, self.tensionEdit, self.feedSpeedEdit,
-                    self.tmaxMinEdit, self.tmaxMaxEdit,
-                    self.coreBcCombo, self.capBcCombo, self.lCaneEdit,
+                    self.tmaxMinEdit, self.tmaxMaxEdit, self.enable3dCheck,
                 )
                 for w in widgets:
                     w.blockSignals(True)
@@ -767,22 +690,11 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
                     ("feed_speed", self.feedSpeedEdit),
                     ("tmax_min", self.tmaxMinEdit),
                     ("tmax_max", self.tmaxMaxEdit),
-                    ("l_cane", self.lCaneEdit),
                 ):
                     if isinstance(state.get(key), str):
                         edit.setText(state[key])
-                for key, combo in (
-                    ("core_bc", self.coreBcCombo),
-                    ("cap_bc", self.capBcCombo),
-                ):
-                    raw = state.get(key)
-                    if isinstance(raw, str):
-                        with contextlib.suppress(ValueError):
-                            bc = ChannelTopBC(raw)
-                            for idx in range(combo.count()):
-                                if combo.itemData(idx) == bc:
-                                    combo.setCurrentIndex(idx)
-                                    break
+                if isinstance(state.get("enable_3d"), bool):
+                    self.enable3dCheck.setChecked(state["enable_3d"])
                 for key, edits in (
                     ("d_st", self.dstEdits),
                     ("t_st", self.tstEdits),
@@ -791,7 +703,6 @@ class CaneDrawingTab(WorkerUiMixin, QWidget):
                         if isinstance(txt, str):
                             edits[i].setText(txt)
             self._apply_nested_gating()
-            self._apply_bc_gating()
             self._update_badges()
         finally:
             self._restoring = False

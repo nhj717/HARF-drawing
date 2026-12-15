@@ -31,7 +31,6 @@ from src.models import (
     CaneDrawResult,
     CaneSweepInputs,
     CaneSweepResult,
-    ChannelTopBC,
     DerivedTargets,
     FailureDiagnostics,
     InputError,
@@ -52,13 +51,17 @@ from src.physics import (
     CapillaryModel,
     CapillaryRun,
     ComputationCancelled,
+    CoupledCaneModel,
+    CoupledCaneRun,
     JacketModel,
     JacketRun,
     assemble_simulation_result,
-    solve_capillaries_top_blocked,
+    compute_schultz_davis_velocity_split,
+    elliptical_wall_and_axes,
+    solve_cane_coupled,
     solve_capillary,
-    solve_core_top_blocked,
     solve_jacket,
+    solve_ring_ellipticities,
     uniform_grid,
 )
 
@@ -145,7 +148,6 @@ def solve_initial_tension(
     rtol: float = DEFAULT_RTOL,
     atol=JACKET_ATOL,
     xtol: float = 1e-12,
-    pcore_fn: Callable[[float], float] | None = None,
     cancel_event=None,
     progress: ProgressCallback | None = None,
 ) -> TensionSolution:
@@ -159,7 +161,7 @@ def solve_initial_tension(
     """
     if materials is None:
         materials = MaterialSet.build(inputs)
-    model = JacketModel(inputs, materials, pcore_fn=pcore_fn)
+    model = JacketModel(inputs, materials)
     target = inputs.tension
     L = inputs.L
     state = {"n": 0, "best": None}  # best (|F|, tau0, run)
@@ -1084,6 +1086,122 @@ def _infeasible_cane_advice(
     )
 
 
+@dataclass
+class _CoupledTensionSolution:
+    """Outcome of initial-tension shooting for :class:`CoupledCaneModel`."""
+
+    tau0: float
+    run: CoupledCaneRun | None
+    residual: float
+    converged: bool
+    message: str = ""
+
+
+def _solve_coupled_cane_tension(
+    inputs: SimulationInputs,
+    materials: MaterialSet,
+    *,
+    f_enclosure: float,
+    w_ratio_fns: Sequence[Callable[[float], float]] | None = None,
+    rtol: float = DEFAULT_RTOL,
+    xtol: float = 1e-8,
+    warm_tau0: float | None = None,
+    cancel_event=None,
+) -> _CoupledTensionSolution:
+    """Find ``tau0`` such that ``tau(L) == inputs.tension`` on ``CoupledCaneModel``."""
+    model = CoupledCaneModel(
+        inputs,
+        materials,
+        f_enclosure=f_enclosure,
+        w_ratio_fns=w_ratio_fns,
+    )
+    target = inputs.tension
+    L = inputs.L
+    best: list = [None]
+
+    def eval_F(tau0: float):
+        _check_cancel(cancel_event)
+        run = solve_cane_coupled(
+            model, tau0, rtol=rtol, cancel_event=cancel_event
+        )
+        if run.ok:
+            value = float(run.y_end[0]) - target
+        else:
+            xi = 1.0 + (L - run.z_stop) / L if L > 0.0 else 2.0
+            if run.status in _TENSION_NEGATIVE or run.status in (
+                SimulationStatus.JACKET_COLLAPSE,
+                SimulationStatus.CAPILLARY_COLLAPSE,
+            ):
+                value = -target * xi
+            else:
+                value = 10.0 * target * xi
+        if best[0] is None or abs(value) < best[0][0]:
+            best[0] = (abs(value), float(tau0), run)
+        return value, run
+
+    # Estimate preform weight to center initial bracket tightly around tau0*.
+    a_tot0 = math.pi * (
+        (inputs.R0**2 - inputs.r0**2)
+        + inputs.n_capillaries
+        * sum(r.Rc0**2 - r.rc0**2 for r in inputs.rings)
+    )
+    est_weight = materials.rho(model.T0) * a_tot0 * inputs.g * (0.5 * L)
+    tau_guess = (
+        float(warm_tau0)
+        if warm_tau0 is not None and math.isfinite(warm_tau0) and warm_tau0 > 0.0
+        else (target + est_weight)
+    )
+    a = max(0.8 * tau_guess, 1e-12)
+    b = max(1.25 * tau_guess, target * 1.1)
+    Fa, _ = eval_F(a)
+    Fb, _ = eval_F(b)
+    for _ in range(30):
+        if Fa <= 0.0 <= Fb:
+            break
+        moved = False
+        if Fa > 0.0 and a > 1e-15:
+            a *= 0.5
+            Fa, _ = eval_F(a)
+            moved = True
+        if Fb < 0.0 and b < 1e5 * max(target, 1.0):
+            b *= 2.0
+            Fb, _ = eval_F(b)
+            moved = True
+        if not moved:
+            break
+
+    if not (Fa <= 0.0 <= Fb):
+        _, tau_b, run_b = best[0]
+        return _CoupledTensionSolution(
+            tau0=tau_b,
+            run=run_b,
+            residual=math.inf,
+            converged=False,
+            message=(
+                "No initial tension achieves target draw tension inside "
+                f"[{a:.3g}, {b:.3g}] N."
+            ),
+        )
+
+    def f_shoot(tau0: float) -> float:
+        value, _ = eval_F(tau0)
+        return value
+
+    tau0 = float(brentq(f_shoot, a, b, xtol=xtol, rtol=1e-7, maxiter=80))
+    _, run = eval_F(tau0)
+    if run.ok:
+        residual = abs(float(run.y_end[0]) - target) / target
+    else:
+        residual = math.inf
+    return _CoupledTensionSolution(
+        tau0=tau0,
+        run=run,
+        residual=residual,
+        converged=bool(run.ok and residual <= 1e-5),
+        message=run.message,
+    )
+
+
 def _solve_cane_tmax_1d(
     base_inputs: SimulationInputs,
     materials: MaterialSet,
@@ -1091,9 +1209,11 @@ def _solve_cane_tmax_1d(
     t_min: float,
     t_max: float,
     *,
+    use_coupled: bool = False,
+    f_enclosure: float = 0.90,
+    w_ratio_fns: Sequence[Callable[[float], float]] | None = None,
     warm_Tmax_C: float | None = None,
     warm_half_width_C: float = 35.0,
-    pcore_fn: Callable[[float], float] | None = None,
     cancel_event=None,
     progress: ProgressCallback | None = None,
 ) -> tuple[bool, float, str, str]:
@@ -1105,14 +1225,24 @@ def _solve_cane_tmax_1d(
     ) -> tuple[float, float | None, SimulationStatus]:
         _check_cancel(cancel_event)
         proc = base_inputs.with_process(Tmax_C=float(t_val))
-        tension = solve_initial_tension(
-            proc,
-            materials,
-            rtol=rtol_inner,
-            xtol=xtol_inner,
-            pcore_fn=pcore_fn,
-            cancel_event=cancel_event,
-        )
+        if use_coupled:
+            tension = _solve_coupled_cane_tension(
+                proc,
+                materials,
+                f_enclosure=f_enclosure,
+                w_ratio_fns=w_ratio_fns,
+                rtol=rtol_inner,
+                xtol=xtol_inner,
+                cancel_event=cancel_event,
+            )
+        else:
+            tension = solve_initial_tension(
+                proc,
+                materials,
+                rtol=rtol_inner,
+                xtol=xtol_inner,
+                cancel_event=cancel_event,
+            )
         run = tension.run
         if run is None:
             return (+20.0, None, SimulationStatus.DIVERGED)
@@ -1157,8 +1287,8 @@ def _solve_cane_tmax_1d(
             w_lo = max(t_min, float(warm_Tmax_C) - half_w)
             w_hi = min(t_max, float(warm_Tmax_C) + half_w)
             if w_hi > w_lo:
-                f_lo, _, _ = eval_point(w_lo, 1e-7, 1e-9)
-                f_hi, _, _ = eval_point(w_hi, 1e-7, 1e-9)
+                f_lo, _, _ = eval_point(w_lo, 1e-6, 1e-8)
+                f_hi, _, _ = eval_point(w_hi, 1e-6, 1e-8)
                 if f_lo <= 0.0 <= f_hi:
                     bracket = (w_lo, w_hi)
                     break
@@ -1173,7 +1303,7 @@ def _solve_cane_tmax_1d(
             evals.extend(
                 _scan_grid(
                     chunk,
-                    lambda t: eval_point(float(t), 1e-6, 1e-7),
+                    lambda t: eval_point(float(t), 1e-5, 1e-7),
                     cancel_event,
                 )
             )
@@ -1187,474 +1317,264 @@ def _solve_cane_tmax_1d(
     _notify(progress, "Refining Tmax (Brent)", 0.4)
 
     def f_brent(t_val: float) -> float:
-        val, _, _ = eval_point(t_val, 1e-7, 1e-9)
+        val, _, _ = eval_point(t_val, 1e-6, 1e-8)
         return val
 
     tmax_star = float(
-        brentq(f_brent, bracket[0], bracket[1], xtol=1e-4, maxiter=60)
+        brentq(f_brent, bracket[0], bracket[1], xtol=1e-3, maxiter=60)
     )
     return True, tmax_star, "", ""
 
 
-def _solve_sealed_core_state(
-    base_inputs: SimulationInputs,
+def _make_w_ratio_callables(
+    z_nodes: np.ndarray, w_ratios: Sequence[np.ndarray]
+) -> tuple[Callable[[float], float], ...]:
+    """Build fast scalar piecewise-linear interpolators for ``w_{c,i}/w_bar``."""
+    z_arr = np.asarray(z_nodes, dtype=float)
+    fns: list[Callable[[float], float]] = []
+    for arr in w_ratios:
+        vals = np.asarray(arr, dtype=float)
+
+        def _make(zg=z_arr, vg=vals) -> Callable[[float], float]:
+            def _eval(z_val: float) -> float:
+                return float(np.interp(float(z_val), zg, vg))
+
+            return _eval
+
+        fns.append(_make())
+    return tuple(fns)
+
+
+def _assemble_coupled_cane_result(
+    inputs: SimulationInputs,
+    coupled_run: CoupledCaneRun,
     materials: MaterialSet,
-    s_target: float,
-    t_min: float,
-    t_max: float,
-    tmax_0: float,
     *,
-    rtol: float,
-    cancel_event=None,
-) -> tuple[bool, float, float, TensionSolution | None, str]:
-    """Solve ``(Tmax*, Pcore*)`` hitting ``S_stack == s_target`` and ``S_ie == 1``."""
-    L = base_inputs.L
-    dJ0 = base_inputs.delta_J0
-    gamma_mid = materials.gamma(tmax_0 + 273.15)
-    r_mid = base_inputs.r0 / math.sqrt(s_target)
-    R_mid = base_inputs.R0 / math.sqrt(s_target)
-    p_laplace = gamma_mid * (r_mid + R_mid) / max(r_mid * R_mid, 1e-18)
-    p_guess = min(max(p_laplace, 50.0), 2e4)
-    p_hi = max(5e4, 20.0 * p_guess)
-
-    def res_2d(x: np.ndarray) -> np.ndarray:
-        _check_cancel(cancel_event)
-        t_c = float(x[0])
-        p_pa = float(x[1])
-        proc = base_inputs.with_process(Tmax_C=t_c, Pcore=p_pa)
-        tens = solve_initial_tension(
-            proc, materials, rtol=1e-7, xtol=1e-9, cancel_event=cancel_event
-        )
-        run = tens.run
-        if run is None:
-            return np.array([-10.0, -10.0])
-        xi = 1.0 + (L - run.z_stop) / L if L > 0.0 else 2.0
-        if run.ok:
-            wL = float(run.y_end[1])
-            uL = float(run.y_end[2])
-            s_st = math.sqrt(max(wL / base_inputs.w0, 0.0))
-            rL = math.sqrt(max((uL - dJ0) / max(wL, 1e-30), 0.0))
-            s_ie = s_st * (rL / base_inputs.r0)
-            return np.array([(s_st - s_target) / s_target, s_ie - 1.0])
-        sign = _TP_PENALTY.get(run.status, (-1.0, -1.0))
-        return np.array([sign[0] * 10.0 * xi, sign[1] * 10.0 * xi])
-
-    ls = least_squares(
-        res_2d,
-        np.array([tmax_0, p_guess], dtype=float),
-        bounds=(np.array([t_min, 0.0]), np.array([t_max, p_hi])),
-        x_scale=np.array([50.0, max(p_guess, 100.0)]),
-        diff_step=np.array([1e-5, 1e-4]),
-        ftol=1e-11,
-        xtol=1e-11,
-        gtol=1e-11,
-        max_nfev=35,
+    w_ratio_fns: Sequence[Callable[[float], float]] = (),
+    c_squeeze: float = 1.0,
+    dz: float = DEFAULT_DZ,
+    tau0: float = 0.0,
+    elapsed_s: float = 0.0,
+) -> SimulationResult:
+    """Resample a :class:`CoupledCaneRun` onto ``uniform_grid`` with Layer 3."""
+    status = coupled_run.status
+    z_stop = coupled_run.z_stop
+    z = uniform_grid(z_stop, dz)
+    y = coupled_run.traj(z)
+    tau = y[0]
+    w_bar = np.maximum(y[1], 1e-12 * inputs.w0)
+    uJ = y[2]
+    TJ = y[3]
+    dJ0 = inputs.delta_J0
+    R = np.sqrt(np.maximum(uJ / w_bar, 0.0))
+    r = np.sqrt(np.maximum((uJ - dJ0) / w_bar, 0.0))
+    Ta = (
+        coupled_run.model.ambient_array(z)
+        if coupled_run.model is not None
+        else np.full_like(z, inputs.Text_C + 273.15)
     )
-    tmax_star = float(np.clip(ls.x[0], t_min, t_max))
-    pcore_star = float(np.clip(ls.x[1], 0.0, p_hi))
-    proc_star = base_inputs.with_process(Tmax_C=tmax_star, Pcore=pcore_star)
-    tens_star = solve_initial_tension(
-        proc_star, materials, rtol=rtol, xtol=1e-12, cancel_event=cancel_event
-    )
-    if (
-        tens_star.run is None
-        or not tens_star.run.ok
-        or not (tens_star.converged or tens_star.residual <= _TENSION_NEAR_TOL)
-    ):
-        return (
-            False,
-            tmax_star,
-            pcore_star,
-            tens_star,
-            "Sealed-core (Tmax, Pcore) solve did not produce a valid trajectory.",
-        )
-    wL = float(tens_star.run.y_end[1])
-    uL = float(tens_star.run.y_end[2])
-    s_st = math.sqrt(max(wL / base_inputs.w0, 0.0))
-    rL = math.sqrt(max((uL - dJ0) / max(wL, 1e-30), 0.0))
-    s_ie = s_st * (rL / base_inputs.r0)
-    if abs(s_st - s_target) / s_target > 1e-4 or abs(s_ie - 1.0) > 1e-4:
-        return (
-            False,
-            tmax_star,
-            pcore_star,
-            tens_star,
-            (
-                f"Sealed-core solve landed at S_stack = {s_st:.5g}, "
-                f"S_ie,st = {s_ie:.5g} (target {s_target:.5g}, 1.0)."
-            ),
-        )
-    return True, tmax_star, pcore_star, tens_star, ""
-
-
-def _solve_ring0_sealed_against_pcore_fn(
-    jacket_run: JacketRun,
-    proc: SimulationInputs,
-    materials: MaterialSet,
-    p_core_fn: Callable[[float], float],
-    *,
-    rtol: float,
-    cancel_event=None,
-) -> tuple[bool, float]:
-    """Find constant ``p1*`` so ring 1 hits ``S_ce = 1`` against ``p_core(z)``."""
-    ring0 = proc.rings[0]
-    wL = float(jacket_run.y_end[1])
-    Rc_target = math.sqrt(ring0.Rc0**2 * proc.w0 / max(wL, 1e-30))
-    L = proc.L
-
-    def eval_p1(p1_val: float) -> float:
-        _check_cancel(cancel_event)
-
-        def dp_fn(z: float) -> float:
-            return p1_val - float(p_core_fn(z))
-
-        model = CapillaryModel(
-            proc,
-            materials,
-            0,
-            0.0,
-            jacket_run.traj,
-            jacket_run.z_stop,
-            dp_fn=dp_fn,
-        )
-        run = solve_capillary(model, rtol=rtol, cancel_event=cancel_event)
-        if run.ok:
-            Rc_end = math.sqrt(max(run.uc_end / wL, 0.0))
-            return (Rc_end - Rc_target) / Rc_target
-        xi = 1.0 + (L - run.z_stop) / L if L > 0.0 else 2.0
-        if run.status == SimulationStatus.CAPILLARY_COLLAPSE:
-            return -10.0 * xi
-        return +10.0 * xi
-
-    p_lo = -100.0
-    p_hi = max(float(p_core_fn(0.0)) + 500.0, 500.0)
-    f_lo = eval_p1(p_lo)
-    f_hi = eval_p1(p_hi)
-    for _ in range(25):
-        if f_lo <= 0.0 <= f_hi:
-            break
-        if f_hi < 0.0:
-            p_hi *= 2.5
-            f_hi = eval_p1(p_hi)
-        elif f_lo > 0.0:
-            p_lo -= 500.0
-            f_lo = eval_p1(p_lo)
+    nb = inputs.nb_nested
+    Rc_list: list[np.ndarray] = []
+    rc_list: list[np.ndarray] = []
+    T_cap_list: list[np.ndarray] = []
+    w_cap_list: list[np.ndarray] = []
+    for i in range(nb):
+        uc_i = y[4 + 2 * i]
+        Tc_i = y[5 + 2 * i]
+        if i < len(w_ratio_fns):
+            w_ratio_i = np.array(
+                [w_ratio_fns[i](float(zk)) for zk in z], dtype=float
+            )
         else:
-            break
-    if not (f_lo <= 0.0 <= f_hi):
-        return False, max(p_hi, 0.0)
-    p1_star = float(brentq(eval_p1, p_lo, p_hi, xtol=1e-6, maxiter=80))
-    return True, p1_star
+            w_ratio_i = np.ones_like(z, dtype=float)
+        wc_i = np.maximum(w_bar * w_ratio_i, 1e-12 * inputs.w0)
+        dc0_i = inputs.delta_c0(i)
+        Rc_list.append(np.sqrt(np.maximum(uc_i / wc_i, 0.0)))
+        rc_list.append(np.sqrt(np.maximum((uc_i - dc0_i) / wc_i, 0.0)))
+        T_cap_list.append(Tc_i)
+        w_cap_list.append(wc_i)
 
-
-def _solve_sealed_capillary_pressures(
-    jacket_run: JacketRun,
-    proc: SimulationInputs,
-    materials: MaterialSet,
-    p_core_val_or_fn: float | Callable[[float], float],
-    *,
-    rtol: float,
-    cancel_event=None,
-) -> tuple[bool, tuple[float, ...], str]:
-    """Solve exact constant gauge pressures ``p_i*`` yielding ``S_ce,st,i = 1.0``."""
-    wL = float(jacket_run.y_end[1])
-    p_sealed: list[float] = []
-    p_core_callable = callable(p_core_val_or_fn)
-    p_below = 0.0 if p_core_callable else float(p_core_val_or_fn)
-
-    for i, ring in enumerate(proc.rings):
-        _check_cancel(cancel_event)
-        if i == 0 and p_core_callable:
-            ok0, p1_star = _solve_ring0_sealed_against_pcore_fn(
-                jacket_run,
-                proc,
+    # Layer 3: integrate ellipticity on a smooth <= 1001-pt grid, then interp.
+    if z.size >= 3 and c_squeeze > 0.0:
+        if z.size > 1001:
+            z_e = np.linspace(float(z[0]), float(z[-1]), 1001)
+            R_e = np.interp(z_e, z, R)
+            r_e = np.interp(z_e, z, r)
+            Rc_e = tuple(np.interp(z_e, z, arr) for arr in Rc_list)
+            rc_e = tuple(np.interp(z_e, z, arr) for arr in rc_list)
+            wc_e = tuple(np.interp(z_e, z, arr) for arr in w_cap_list)
+            Tc_e = tuple(np.interp(z_e, z, arr) for arr in T_cap_list)
+            dR_e = np.gradient(R_e, z_e, edge_order=2)
+            ell_e = solve_ring_ellipticities(
+                z_e,
+                R_e,
+                r_e,
+                dR_e,
+                Rc_e,
+                rc_e,
+                wc_e,
+                Tc_e,
                 materials,
-                p_core_val_or_fn,
-                rtol=rtol,
-                cancel_event=cancel_event,
+                c_squeeze=c_squeeze,
             )
-            if not ok0:
-                return (
-                    False,
-                    tuple(p_sealed),
-                    "Failed to bracket sealed equilibrium pressure for ring 1.",
-                )
-            p_sealed.append(p1_star)
-            p_below = p1_star
-            continue
+            ell_z = tuple(np.interp(z, z_e, arr) for arr in ell_e)
+        else:
+            dR_z = np.gradient(R, z, edge_order=2)
+            ell_z = solve_ring_ellipticities(
+                z,
+                R,
+                r,
+                dR_z,
+                Rc_list,
+                rc_list,
+                w_cap_list,
+                T_cap_list,
+                materials,
+                c_squeeze=c_squeeze,
+            )
+    else:
+        ell_z = tuple(np.ones_like(z, dtype=float) for _ in range(nb))
 
-        Rc_target = math.sqrt(ring.Rc0**2 * proc.w0 / max(wL, 1e-30))
-        sol = solve_capillary_delta_p(
-            jacket_run,
-            proc,
-            materials,
-            i,
-            Rc_target,
-            dP_range=(-100.0, 2e5),
-            rtol=rtol,
-            cancel_event=cancel_event,
+    diagnostics = (
+        None
+        if status == SimulationStatus.SUCCESS
+        else FailureDiagnostics.from_status(
+            status,
+            z_stop,
+            ring=coupled_run.ring,
+            event_name=coupled_run.event_name,
         )
-        if not sol.converged:
-            return (
-                False,
-                tuple(p_sealed),
-                f"Failed to solve sealed pressure for ring {i + 1}: {sol.message}",
-            )
-        p_below = p_below + float(sol.delta_p)
-        p_sealed.append(p_below)
-    return True, tuple(p_sealed), ""
-
-
-def _laplace_capillary_scales(
-    proc: SimulationInputs,
-    materials: MaterialSet,
-    s_stack: float,
-    p_core_base: float,
-) -> tuple[float, ...]:
-    """Analytical Laplace fallback pressure scales [Pa] for top-blocked BVP."""
-    t_ref = proc.Tmax_C + 273.15
-    acc = max(p_core_base, 0.0)
-    scales: list[float] = []
-    for i, ring in enumerate(proc.rings):
-        gam = materials.rings[i].gamma(t_ref)
-        r_m = ring.rc0 / math.sqrt(max(s_stack, 1.0))
-        R_m = ring.Rc0 / math.sqrt(max(s_stack, 1.0))
-        dp_est = gam * (r_m + R_m) / max(r_m * R_m, 1e-18)
-        acc += max(dp_est, 50.0)
-        scales.append(acc)
-    return tuple(scales)
-
-
-def _solve_cane_capillaries_for_bc(
-    cap_bc: ChannelTopBC,
-    jacket_run: JacketRun,
-    proc: SimulationInputs,
-    materials: MaterialSet,
-    cane_cfg: CaneDrawInputs,
-    p_core_val_or_fn: float | Callable[[float | np.ndarray], float | np.ndarray],
-    *,
-    rtol: float,
-    cancel_event=None,
-) -> tuple[
-    bool,
-    SimulationStatus,
-    tuple[CapillaryRun, ...],
-    tuple[Callable[[np.ndarray], np.ndarray], ...],
-    tuple[float, ...],
-    tuple[float, ...],
-    str,
-    str,
-    int | None,
-]:
-    """Solve capillaries along ``jacket_run`` for the chosen ``cap_bc``."""
-    nb = proc.nb_nested
-    p_core_callable = callable(p_core_val_or_fn)
-
-    def _const_fn(val: float) -> Callable[[np.ndarray], np.ndarray]:
-        v = float(val)
-
-        def _f(z_arr: np.ndarray) -> np.ndarray:
-            return np.full_like(np.asarray(z_arr, dtype=float), v, dtype=float)
-
-        return _f
-
-    if cap_bc == ChannelTopBC.OPEN:
-        runs: list[CapillaryRun] = []
-        for i in range(nb):
-            if i == 0 and p_core_callable:
-                def _dp0(z: float) -> float:
-                    return -float(p_core_val_or_fn(z))
-
-                model = CapillaryModel(
-                    proc,
-                    materials,
-                    0,
-                    0.0,
-                    jacket_run.traj,
-                    jacket_run.z_stop,
-                    dp_fn=_dp0,
-                )
-            else:
-                dp_i = -float(p_core_val_or_fn) if i == 0 else 0.0
-                model = CapillaryModel(
-                    proc,
-                    materials,
-                    i,
-                    dp_i,
-                    jacket_run.traj,
-                    jacket_run.z_stop,
-                )
-            runs.append(
-                solve_capillary(model, rtol=rtol, cancel_event=cancel_event)
-            )
-        p_fns = tuple(_const_fn(0.0) for _ in range(nb))
-        zeros = (0.0,) * nb
-        for i, cap in enumerate(runs):
-            if not cap.ok:
-                return (
-                    False,
-                    cap.status,
-                    tuple(runs),
-                    p_fns,
-                    zeros,
-                    zeros,
-                    cap.message
-                    or f"Capillary ring {i + 1} failed ({cap.status.value}).",
-                    (
-                        "Increase draw tension, lower target S_stack, or seal "
-                        "the capillary top end."
-                    ),
-                    i + 1,
-                )
-        return (
-            True,
-            SimulationStatus.SUCCESS,
-            tuple(runs),
-            p_fns,
-            zeros,
-            zeros,
-            "",
-            "",
-            None,
-        )
-
-    if cap_bc == ChannelTopBC.BOTH_SEALED:
-        ok_s, p_sealed, msg_s = _solve_sealed_capillary_pressures(
-            jacket_run,
-            proc,
-            materials,
-            p_core_val_or_fn,
-            rtol=rtol,
-            cancel_event=cancel_event,
-        )
-        if not ok_s:
-            return (
-                False,
-                SimulationStatus.INFEASIBLE,
-                (),
-                (),
-                (),
-                (),
-                msg_s,
-                "Check stack geometry, tension, or Tmax bounds.",
-                None,
-            )
-        runs = []
-        for i in range(nb):
-            if i == 0 and p_core_callable:
-                p0_s = float(p_sealed[0])
-
-                def _dp_s0(z: float, p_val: float = p0_s) -> float:
-                    return p_val - float(p_core_val_or_fn(z))
-
-                model = CapillaryModel(
-                    proc,
-                    materials,
-                    0,
-                    0.0,
-                    jacket_run.traj,
-                    jacket_run.z_stop,
-                    dp_fn=_dp_s0,
-                )
-            else:
-                p_out = (
-                    float(p_core_val_or_fn)
-                    if i == 0
-                    else float(p_sealed[i - 1])
-                )
-                model = CapillaryModel(
-                    proc,
-                    materials,
-                    i,
-                    float(p_sealed[i]) - p_out,
-                    jacket_run.traj,
-                    jacket_run.z_stop,
-                )
-            runs.append(
-                solve_capillary(model, rtol=rtol, cancel_event=cancel_event)
-            )
-        p_fns = tuple(_const_fn(p) for p in p_sealed)
-        for i, cap in enumerate(runs):
-            if not cap.ok:
-                return (
-                    False,
-                    cap.status,
-                    tuple(runs),
-                    p_fns,
-                    p_sealed,
-                    p_sealed,
-                    cap.message or f"Sealed capillary ring {i + 1} failed.",
-                    "Check stack geometry or draw tension.",
-                    i + 1,
-                )
-        return (
-            True,
-            SimulationStatus.SUCCESS,
-            tuple(runs),
-            p_fns,
-            p_sealed,
-            p_sealed,
-            "",
-            "",
-            None,
-        )
-
-    # TOP_BLOCKED: compute exact sealed scales as natural normalization, then BVP.
-    wL = float(jacket_run.y_end[1])
-    s_stack = math.sqrt(max(wL / proc.w0, 1.0))
-    p_core_base = (
-        float(p_core_val_or_fn(0.0))
-        if p_core_callable
-        else float(p_core_val_or_fn)
     )
-    ok_sc, p_scales, _ = _solve_sealed_capillary_pressures(
-        jacket_run,
-        proc,
-        materials,
-        p_core_val_or_fn,
-        rtol=max(rtol, 1e-7),
-        cancel_event=cancel_event,
+    return SimulationResult(
+        status=status,
+        inputs=inputs,
+        z=z,
+        tau=tau,
+        w=w_bar,
+        T=TJ,
+        Ta=Ta,
+        R=R,
+        r=r,
+        Rc=tuple(Rc_list),
+        rc=tuple(rc_list),
+        tau0=tau0,
+        diagnostics=diagnostics,
+        elapsed_s=elapsed_s,
+        T_cap_z=tuple(T_cap_list),
+        w_cap_z=tuple(w_cap_list),
+        ellipticity_z=ell_z,
     )
-    if not ok_sc or len(p_scales) != nb:
-        p_scales = _laplace_capillary_scales(
-            proc, materials, s_stack, p_core_base
+
+
+def _compute_cane_3d_diagnostics(
+    sim: SimulationResult, *, enable_3d: bool
+) -> dict:
+    """Compute slenderness, thermal lag, velocity split, and ovoid metrics."""
+    nb = sim.inputs.nb_nested
+    if len(sim.z) < 3:
+        return {
+            "slenderness_eps": math.nan,
+            "max_neck_slope": math.nan,
+            "dT_cap_neck_K": (0.0,) * nb,
+            "max_dw_cap_rel": (0.0,) * nb,
+            "ellipticity": (1.0,) * nb,
+            "t_c_ell": (),
+            "D_core_c_ell": math.nan,
+            "max_azimuthal_contact": sim.max_rc1_over_rcontact,
+            "max_nested_radial_ratio": (),
+        }
+
+    z = np.asarray(sim.z, dtype=float)
+    R = np.asarray(sim.R, dtype=float)
+    r = np.asarray(sim.r, dtype=float)
+    w = np.maximum(np.asarray(sim.w, dtype=float), 1e-15)
+    dRdz = np.gradient(R, z, edge_order=2)
+    dwdz = np.gradient(w, z, edge_order=2)
+    max_slope = float(np.max(np.abs(dRdz)))
+
+    # 10%-90% outer-radius transition span L_10_90
+    dR_span = float(R[0] - R[-1])
+    if dR_span > 1e-12:
+        r_hi = R[-1] + 0.9 * dR_span
+        r_lo = R[-1] + 0.1 * dR_span
+        z10 = float(z[int(np.argmin(np.abs(R - r_hi)))])
+        z90 = float(z[int(np.argmin(np.abs(R - r_lo)))])
+        L_10_90 = max(abs(z90 - z10), 1e-12)
+        eps = float(R[0] / L_10_90)
+    else:
+        eps = 0.0
+
+    i_peak = int(np.argmax(dwdz / w))
+    if len(sim.T_cap_z) == nb:
+        dT_neck = tuple(
+            float(sim.T_cap_z[i][i_peak] - sim.T[i_peak]) for i in range(nb)
+        )
+    else:
+        dT_neck = (0.0,) * nb
+
+    if len(sim.w_cap_z) == nb:
+        max_dw = tuple(
+            float(np.max(np.abs(sim.w_cap_z[i] - w) / w)) for i in range(nb)
+        )
+    else:
+        max_dw = (0.0,) * nb
+
+    ell_arrays = (
+        sim.ellipticity_z
+        if len(sim.ellipticity_z) == nb
+        else tuple(np.ones_like(z, dtype=float) for _ in range(nb))
+    )
+    ell_end = tuple(float(ell_arrays[i][-1]) for i in range(nb))
+
+    t_ell_end: list[float] = []
+    b_in_all: list[np.ndarray] = []
+    a_out_all: list[np.ndarray] = []
+    b_out_all: list[np.ndarray] = []
+    for i in range(nb):
+        _a_in, b_in, t_ell, a_out, b_out = elliptical_wall_and_axes(
+            sim.Rc[i], sim.rc[i], ell_arrays[i]
+        )
+        t_ell_end.append(float(t_ell[-1]))
+        b_in_all.append(np.asarray(b_in, dtype=float))
+        a_out_all.append(np.asarray(a_out, dtype=float))
+        b_out_all.append(np.asarray(b_out, dtype=float))
+
+    d_core_ell = float(2.0 * (r[-1] - 2.0 * b_out_all[0][-1])) if nb else float(
+        2.0 * r[-1]
+    )
+
+    contact = np.asarray(sim.R_contact, dtype=float)
+    if nb and contact.size == z.size:
+        good = np.isfinite(contact) & (contact > 0.0) & np.isfinite(a_out_all[0])
+        max_az = (
+            float(np.max(a_out_all[0][good] / contact[good]))
+            if np.any(good)
+            else None
+        )
+    else:
+        max_az = sim.max_rc1_over_rcontact
+
+    nested_ratios: list[float] = []
+    for i in range(1, nb):
+        denom = b_in_all[i - 1]
+        good_n = np.isfinite(denom) & (denom > 0.0) & np.isfinite(b_out_all[i])
+        nested_ratios.append(
+            float(np.max(b_out_all[i][good_n] / denom[good_n]))
+            if np.any(good_n)
+            else math.nan
         )
 
-    bvp_run = solve_capillaries_top_blocked(
-        jacket_run,
-        proc,
-        materials,
-        cane_cfg.L_cane,
-        p_scales,
-        p_core_fn=p_core_val_or_fn,
-        cancel_event=cancel_event,
-    )
-    if not bvp_run.ok:
-        return (
-            False,
-            bvp_run.status,
-            bvp_run.capillary_runs,
-            bvp_run.p_cap_fns,
-            bvp_run.P_cap_0,
-            bvp_run.P_cap_L,
-            bvp_run.message,
-            (
-                "Adjust hanging cane length L_cane, draw tension, or "
-                "switch top-end boundary conditions."
-            ),
-            bvp_run.ring,
-        )
-    return (
-        True,
-        SimulationStatus.SUCCESS,
-        bvp_run.capillary_runs,
-        bvp_run.p_cap_fns,
-        bvp_run.P_cap_0,
-        bvp_run.P_cap_L,
-        "",
-        "",
-        None,
-    )
+    return {
+        "slenderness_eps": eps,
+        "max_neck_slope": max_slope,
+        "dT_cap_neck_K": dT_neck,
+        "max_dw_cap_rel": max_dw,
+        "ellipticity": ell_end if enable_3d else (1.0,) * nb,
+        "t_c_ell": tuple(t_ell_end),
+        "D_core_c_ell": d_core_ell,
+        "max_azimuthal_contact": max_az,
+        "max_nested_radial_ratio": tuple(nested_ratios),
+    }
 
 
 def run_cane_draw(
@@ -1667,13 +1587,14 @@ def run_cane_draw(
     cancel_event=None,
     progress: ProgressCallback | None = None,
 ) -> CaneDrawResult:
-    """Solve Stage-1 cane drawing ``Tmax*`` and internal self-pressurization.
+    """Solve Stage-1 ambient-pressure cane drawing ``Tmax*`` and scaling.
 
-    Supports all 9 combinations of ``(cane_cfg.core_bc, cane_cfg.cap_bc)`` in
-    ``{OPEN, TOP_BLOCKED, BOTH_SEALED}``.  Caller-supplied ``Pcore``/``Pcap``
-    values are ignored (pressures are determined solely by the physical
-    top-end boundary conditions).  Returns structured diagnostics on invalid
-    inputs, infeasibility, collapse, or cancellation without raising.
+    All internal pressures are hard-locked to ambient ``0 Pa``.  When
+    ``cane_cfg.enable_3d_compensation`` is True, activates the Two-Zone
+    Non-Slender model (Layer 1 load sharing + chained radiative shielding,
+    Option 2A non-slender curvature + Schultz-Davis radial velocity split,
+    and Layer 3 transverse ovoid/ellipticity evolution) across ``1..3``
+    nested rings.  Never raises on bad physics; returns structured diagnostics.
     """
     start = time.perf_counter()
     try:
@@ -1690,6 +1611,9 @@ def run_cane_draw(
         return CaneDrawResult(
             status=SimulationStatus.INPUT_ERROR,
             S_stack_target=getattr(cane_cfg, "S_stack_target", math.nan),
+            enable_3d_compensation=bool(
+                getattr(cane_cfg, "enable_3d_compensation", False)
+            ),
             message=f"Invalid cane drawing inputs: {exc}",
             advice="Fix the highlighted stack/process fields and retry.",
             elapsed_s=time.perf_counter() - start,
@@ -1698,327 +1622,175 @@ def run_cane_draw(
     s_target = float(cane_cfg.S_stack_target)
     t_min = float(cane_cfg.Tmax_min_C)
     t_max = float(cane_cfg.Tmax_max_C)
-    core_bc = cane_cfg.core_bc
-    cap_bc = cane_cfg.cap_bc
+    use_3d = bool(cane_cfg.enable_3d_compensation)
 
     try:
-        # ---- Stage 1: ambient 1D Brent Tmax_0 (warm-start for sealed/blocked) ----
-        ok_t0, tmax_star, msg_t0, adv_t0 = _solve_cane_tmax_1d(
+        # Fast 1D warm-start for Tmax* (coupled Tmax* sits just above Tmax_1d).
+        warm_t = warm_Tmax_C
+        if use_3d and warm_t is None:
+            ok_w, tmax_1d, _, _ = _solve_cane_tmax_1d(
+                base_inputs,
+                materials,
+                s_target,
+                t_min,
+                t_max,
+                use_coupled=False,
+                cancel_event=cancel_event,
+                progress=progress,
+            )
+            if ok_w:
+                warm_t = min(t_max - 1.0, tmax_1d + 20.0)
+
+        ok_t, tmax_star, msg_t, adv_t = _solve_cane_tmax_1d(
             base_inputs,
             materials,
             s_target,
             t_min,
             t_max,
-            warm_Tmax_C=warm_Tmax_C,
+            use_coupled=use_3d,
+            f_enclosure=cane_cfg.f_enclosure,
+            warm_Tmax_C=warm_t,
+            warm_half_width_C=45.0 if use_3d else 35.0,
             cancel_event=cancel_event,
             progress=progress,
         )
-        if not ok_t0:
+        if not ok_t:
             return CaneDrawResult(
                 status=SimulationStatus.INFEASIBLE,
                 S_stack_target=s_target,
-                message=msg_t0,
-                advice=adv_t0,
+                enable_3d_compensation=use_3d,
+                message=msg_t,
+                advice=adv_t,
                 elapsed_s=time.perf_counter() - start,
             )
 
-        # ---- Stage 2: solve jacket + core pressure for core_bc ----
-        p_core_0 = 0.0
-        p_core_L = 0.0
-        p_core_val_or_fn: float | Callable = 0.0
-
-        if core_bc == ChannelTopBC.OPEN:
-            _notify(progress, "Integrating cane trajectory", 0.65)
-            proc = base_inputs.with_process(Tmax_C=tmax_star, Pcore=0.0)
-            tension = solve_initial_tension(
-                proc, materials, rtol=rtol, xtol=1e-12, cancel_event=cancel_event
-            )
-            if tension.run is None or not tension.run.ok:
-                run_j = tension.run
-                return CaneDrawResult(
-                    status=(
-                        run_j.status if run_j is not None else SimulationStatus.DIVERGED
-                    ),
-                    S_stack_target=s_target,
-                    Tmax_C=tmax_star,
-                    tau0=tension.tau0,
-                    message=tension.message or "Final jacket solve failed.",
-                    advice="Adjust draw tension, Tmax window, or stack dimensions.",
-                    elapsed_s=time.perf_counter() - start,
-                )
-            jacket_run = tension.run
-            cap_out = _solve_cane_capillaries_for_bc(
-                cap_bc,
-                jacket_run,
-                proc,
-                materials,
-                cane_cfg,
-                0.0,
+        if not use_3d:
+            _notify(progress, "Integrating 1D cane trajectory", 0.7)
+            final_inputs = base_inputs.with_process(Tmax_C=tmax_star)
+            sim = run_direct_simulation(
+                final_inputs,
+                dz=dz,
                 rtol=rtol,
                 cancel_event=cancel_event,
             )
-        elif core_bc == ChannelTopBC.BOTH_SEALED:
-            _notify(progress, "Solving sealed core (Tmax, Pcore)", 0.55)
-            ok_sc, tmax_star, pcore_star, tension, msg_sc = (
-                _solve_sealed_core_state(
-                    base_inputs,
-                    materials,
-                    s_target,
-                    t_min,
-                    t_max,
-                    tmax_star,
-                    rtol=rtol,
-                    cancel_event=cancel_event,
-                )
-            )
-            if not ok_sc or tension is None or tension.run is None:
-                return CaneDrawResult(
-                    status=SimulationStatus.INFEASIBLE,
-                    S_stack_target=s_target,
-                    Tmax_C=tmax_star,
-                    P_core_0=pcore_star,
-                    P_core_L=pcore_star,
-                    message=msg_sc,
-                    advice="Widen Tmax bounds or adjust draw tension / stack geometry.",
-                    elapsed_s=time.perf_counter() - start,
-                )
-            proc = base_inputs.with_process(Tmax_C=tmax_star, Pcore=pcore_star)
-            jacket_run = tension.run
-            p_core_0 = pcore_star
-            p_core_L = pcore_star
-            p_core_val_or_fn = pcore_star
-            _notify(progress, "Solving capillaries", 0.75)
-            cap_out = _solve_cane_capillaries_for_bc(
-                cap_bc,
-                jacket_run,
-                proc,
-                materials,
-                cane_cfg,
-                pcore_star,
-                rtol=rtol,
-                cancel_event=cancel_event,
-            )
+            tau0_out = sim.tau0
         else:
-            # core_bc == ChannelTopBC.TOP_BLOCKED: Picard loop coupling
-            # Jacket(p_core(z)) <-> Core BVP <-> Capillaries(cap_bc).
-            _notify(progress, "Coupling top-blocked core & capillaries", 0.55)
-            proc = base_inputs.with_process(Tmax_C=tmax_star, Pcore=0.0)
-            tension = solve_initial_tension(
-                proc, materials, rtol=rtol, xtol=1e-12, cancel_event=cancel_event
-            )
-            if tension.run is None or not tension.run.ok:
-                run_j = tension.run
-                return CaneDrawResult(
-                    status=(
-                        run_j.status if run_j is not None else SimulationStatus.DIVERGED
-                    ),
-                    S_stack_target=s_target,
-                    Tmax_C=tmax_star,
-                    tau0=tension.tau0,
-                    message=tension.message or "Initial jacket solve failed.",
-                    advice="Adjust draw tension, Tmax window, or stack dimensions.",
-                    elapsed_s=time.perf_counter() - start,
-                )
-            jacket_run = tension.run
-            cap_out = _solve_cane_capillaries_for_bc(
-                cap_bc,
-                jacket_run,
-                proc,
+            # Pass 1 final coupled trajectory -> Option 2A Schultz-Davis split
+            _notify(progress, "Computing non-slender velocity split", 0.65)
+            proc1 = base_inputs.with_process(Tmax_C=tmax_star)
+            tens1 = _solve_coupled_cane_tension(
+                proc1,
                 materials,
-                cane_cfg,
-                0.0,
+                f_enclosure=cane_cfg.f_enclosure,
                 rtol=max(rtol, 1e-7),
+                xtol=1e-10,
                 cancel_event=cancel_event,
             )
-
-            gamma_mid = materials.gamma(tmax_star + 273.15)
-            r_mid = base_inputs.r0 / math.sqrt(s_target)
-            R_mid = base_inputs.R0 / math.sqrt(s_target)
-            p_core_scale = max(
-                gamma_mid * (r_mid + R_mid) / max(r_mid * R_mid, 1e-18), 50.0
-            )
-            prev_p0 = math.inf
-            prev_tmax = tmax_star
-            core_run = None
-
-            for picard_it in range(6):
-                _check_cancel(cancel_event)
-                cap_runs_curr = cap_out[2]
-                if cap_runs_curr and cap_runs_curr[0].ok:
-                    cap0_traj = cap_runs_curr[0].traj
-                    j_traj = jacket_run.traj
-
-                    def _rc1_fn(
-                        zm: np.ndarray,
-                        c_tr=cap0_traj,
-                        j_tr=j_traj,
-                    ) -> np.ndarray:
-                        w_z = np.maximum(j_tr(zm)[1], 1e-12 * base_inputs.w0)
-                        uc_z = c_tr(zm)[0]
-                        return np.sqrt(np.maximum(uc_z / w_z, 0.0))
-
-                else:
-                    j_traj = jacket_run.traj
-                    rc0_val = base_inputs.rings[0].Rc0
-
-                    def _rc1_fn(
-                        zm: np.ndarray, j_tr=j_traj, rc0_v: float = rc0_val
-                    ) -> np.ndarray:
-                        w_z = np.maximum(j_tr(zm)[1], 1e-12 * base_inputs.w0)
-                        return rc0_v * np.sqrt(base_inputs.w0 / w_z)
-
-                core_run = solve_core_top_blocked(
-                    jacket_run,
-                    proc,
-                    _rc1_fn,
-                    cane_cfg.L_cane,
-                    p_scale=p_core_scale,
-                    cancel_event=cancel_event,
+            if tens1.run is None or not tens1.run.ok:
+                run_c = tens1.run
+                return CaneDrawResult(
+                    status=(
+                        run_c.status
+                        if run_c is not None
+                        else SimulationStatus.DIVERGED
+                    ),
+                    S_stack_target=s_target,
+                    Tmax_C=tmax_star,
+                    tau0=tens1.tau0,
+                    enable_3d_compensation=True,
+                    message=tens1.message or "Coupled cane integration failed.",
+                    advice="Adjust draw tension, Tmax window, or stack geometry.",
+                    elapsed_s=time.perf_counter() - start,
                 )
-                if not core_run.ok:
-                    return CaneDrawResult(
-                        status=SimulationStatus.DIVERGED,
-                        S_stack_target=s_target,
-                        Tmax_C=tmax_star,
-                        message=core_run.message,
-                        advice="Adjust hanging cane length L_cane or stack geometry.",
-                        elapsed_s=time.perf_counter() - start,
+
+            c_run = tens1.run
+            z_sd = np.linspace(0.0, c_run.z_stop, 401)
+            y_sd = c_run.traj(z_sd)
+            w_sd = np.maximum(y_sd[1], 1e-12 * base_inputs.w0)
+            R_sd = np.sqrt(np.maximum(y_sd[2] / w_sd, 0.0))
+            r_sd = np.sqrt(np.maximum((y_sd[2] - base_inputs.delta_J0) / w_sd, 0.0))
+            Rc_sd = tuple(
+                np.sqrt(np.maximum(y_sd[4 + 2 * i] / w_sd, 0.0))
+                for i in range(base_inputs.nb_nested)
+            )
+            rc_sd = tuple(
+                np.sqrt(
+                    np.maximum(
+                        (y_sd[4 + 2 * i] - base_inputs.delta_c0(i)) / w_sd, 0.0
                     )
-                p_core_0 = core_run.P_core_0
-                p_core_L = core_run.P_core_L
-                p_core_val_or_fn = core_run.p_fn
+                )
+                for i in range(base_inputs.nb_nested)
+            )
+            assert c_run.model is not None
+            dwdz_sd, dRdz_sd = c_run.model.exact_axial_derivatives(z_sd, y_sd)
+            w_ratios = compute_schultz_davis_velocity_split(
+                z_sd,
+                R_sd,
+                r_sd,
+                w_sd,
+                dwdz_sd,
+                dRdz_sd,
+                Rc_sd,
+                rc_sd,
+                l_four=base_inputs.Lfour,
+            )
+            w_ratio_fns = _make_w_ratio_callables(z_sd, w_ratios)
 
-                if (
-                    picard_it >= 1
-                    and abs(p_core_0 - prev_p0) <= 1e-2
-                    and abs(tmax_star - prev_tmax) <= 1e-3
-                ):
-                    break
-                prev_p0 = p_core_0
-                prev_tmax = tmax_star
-
-                ok_tp, tmax_new, msg_tp, adv_tp = _solve_cane_tmax_1d(
+            # Pass 2: warm-refine Tmax* with w_ratio_fns if split is non-trivial
+            max_shift = max(
+                (float(np.max(np.abs(arr - 1.0))) for arr in w_ratios),
+                default=0.0,
+            )
+            if max_shift > 1e-3:
+                _notify(progress, "Refining 3D-compensated cane draw", 0.8)
+                ok_t2, tmax_2, _, _ = _solve_cane_tmax_1d(
                     base_inputs,
                     materials,
                     s_target,
                     t_min,
                     t_max,
+                    use_coupled=True,
+                    f_enclosure=cane_cfg.f_enclosure,
+                    w_ratio_fns=w_ratio_fns,
                     warm_Tmax_C=tmax_star,
-                    warm_half_width_C=2.0,
-                    pcore_fn=core_run.p_fn,
+                    warm_half_width_C=5.0,
                     cancel_event=cancel_event,
                 )
-                if not ok_tp:
-                    return CaneDrawResult(
-                        status=SimulationStatus.INFEASIBLE,
-                        S_stack_target=s_target,
-                        Tmax_C=tmax_star,
-                        P_core_0=p_core_0,
-                        P_core_L=p_core_L,
-                        message=msg_tp,
-                        advice=adv_tp,
-                        elapsed_s=time.perf_counter() - start,
-                    )
-                tmax_star = tmax_new
-                proc = base_inputs.with_process(Tmax_C=tmax_star, Pcore=p_core_0)
-                tension = solve_initial_tension(
-                    proc,
-                    materials,
-                    rtol=rtol,
-                    xtol=1e-12,
-                    pcore_fn=core_run.p_fn,
-                    cancel_event=cancel_event,
-                )
-                if tension.run is None or not tension.run.ok:
-                    run_j = tension.run
-                    return CaneDrawResult(
-                        status=(
-                            run_j.status
-                            if run_j is not None
-                            else SimulationStatus.DIVERGED
-                        ),
-                        S_stack_target=s_target,
-                        Tmax_C=tmax_star,
-                        P_core_0=p_core_0,
-                        P_core_L=p_core_L,
-                        message=tension.message or "Top-blocked jacket solve failed.",
-                        advice="Adjust draw tension, L_cane, or Tmax window.",
-                        elapsed_s=time.perf_counter() - start,
-                    )
-                jacket_run = tension.run
-                cap_out = _solve_cane_capillaries_for_bc(
-                    cap_bc,
-                    jacket_run,
-                    proc,
-                    materials,
-                    cane_cfg,
-                    core_run.p_fn,
-                    rtol=rtol,
-                    cancel_event=cancel_event,
-                )
+                if ok_t2:
+                    tmax_star = tmax_2
 
-        # ---- Stage 3: assemble SimulationResult + CaneDrawResult ----
-        (
-            cap_ok,
-            cap_status,
-            cap_runs,
-            p_cap_fns,
-            p_cap_0,
-            p_cap_L,
-            cap_msg,
-            cap_adv,
-            cap_ring,
-        ) = cap_out
-
-        final_pcap = (
-            p_cap_0
-            if len(p_cap_0) == base_inputs.nb_nested
-            else (0.0,) * base_inputs.nb_nested
-        )
-        final_inputs = base_inputs.with_process(
-            Tmax_C=tmax_star, Pcore=p_core_0, Pcap=final_pcap
-        )
-
-        # Sample axial pressure arrays onto the exact uniform grid z.
-        z_stop = jacket_run.z_stop
-        if cap_runs:
-            for c_run in cap_runs:
-                if not c_run.ok:
-                    z_stop = min(z_stop, c_run.z_stop)
-                    break
-        z_grid = uniform_grid(z_stop, dz)
-        if callable(p_core_val_or_fn):
-            p_core_z = np.asarray(p_core_val_or_fn(z_grid), dtype=float)
-        else:
-            p_core_z = np.full_like(z_grid, float(p_core_val_or_fn), dtype=float)
-        p_cap_z = tuple(
-            np.asarray(fn(z_grid), dtype=float) for fn in p_cap_fns
-        )
-
-        diag_override = None
-        status_override = None
-        if not cap_ok:
-            status_override = cap_status
-            diag_override = FailureDiagnostics(
-                status=cap_status,
-                z_stop=z_stop,
-                message=cap_msg,
-                advice=cap_adv,
-                ring=cap_ring,
+            final_inputs = base_inputs.with_process(Tmax_C=tmax_star)
+            tens2 = _solve_coupled_cane_tension(
+                final_inputs,
+                materials,
+                f_enclosure=cane_cfg.f_enclosure,
+                w_ratio_fns=w_ratio_fns,
+                rtol=rtol,
+                xtol=1e-11,
+                cancel_event=cancel_event,
             )
-
-        sim = assemble_simulation_result(
-            final_inputs,
-            jacket_run,
-            cap_runs,
-            dz=dz,
-            tau0=tension.tau0,
-            elapsed_s=time.perf_counter() - start,
-            diagnostics=diag_override,
-            status_override=status_override,
-            p_core_z=p_core_z,
-            p_cap_z=p_cap_z,
-        )
+            if tens2.run is None:
+                return CaneDrawResult(
+                    status=SimulationStatus.DIVERGED,
+                    S_stack_target=s_target,
+                    Tmax_C=tmax_star,
+                    tau0=tens2.tau0,
+                    enable_3d_compensation=True,
+                    message=tens2.message or "Final coupled cane draw failed.",
+                    advice="Adjust draw tension, Tmax window, or stack geometry.",
+                    elapsed_s=time.perf_counter() - start,
+                )
+            sim = _assemble_coupled_cane_result(
+                final_inputs,
+                tens2.run,
+                materials,
+                w_ratio_fns=w_ratio_fns,
+                c_squeeze=cane_cfg.c_squeeze,
+                dz=dz,
+                tau0=tens2.tau0,
+                elapsed_s=time.perf_counter() - start,
+            )
+            tau0_out = tens2.tau0
 
         s_stack = math.nan
         s_ie_st = math.nan
@@ -2028,6 +1800,7 @@ def run_cane_draw(
             s_stack = float(s_st_z[-1])
             s_ie_st = float(s_ie_z[-1])
             s_ce_st = tuple(float(arr[-1]) for arr in s_ce_z)
+        diag_3d = _compute_cane_3d_diagnostics(sim, enable_3d=use_3d)
 
         if not sim.ok:
             diag = sim.diagnostics
@@ -2037,27 +1810,16 @@ def run_cane_draw(
                 if diag
                 else "Adjust draw tension, Tmax window, or stack dimensions."
             )
-            if (
-                sim.status == SimulationStatus.CAPILLARY_COLLAPSE
-                and cap_bc == ChannelTopBC.OPEN
-            ):
-                base_adv = (
-                    base_adv
-                    + " Increasing draw tension, lowering target S_stack, or "
-                    "blocking the capillary top end reduces collapse."
-                )
             return CaneDrawResult(
                 status=sim.status,
                 S_stack_target=s_target,
                 Tmax_C=tmax_star,
-                tau0=sim.tau0,
+                tau0=tau0_out,
                 S_stack=s_stack,
                 S_ie_st=s_ie_st,
                 S_ce_st=s_ce_st,
-                P_core_0=p_core_0,
-                P_core_L=p_core_L,
-                P_cap_0=p_cap_0,
-                P_cap_L=p_cap_L,
+                enable_3d_compensation=use_3d,
+                **diag_3d,
                 result=sim,
                 message=base_msg,
                 advice=base_adv,
@@ -2071,14 +1833,12 @@ def run_cane_draw(
                 status=SimulationStatus.SUCCESS,
                 S_stack_target=s_target,
                 Tmax_C=tmax_star,
-                tau0=sim.tau0,
+                tau0=tau0_out,
                 S_stack=s_stack,
                 S_ie_st=s_ie_st,
                 S_ce_st=s_ce_st,
-                P_core_0=p_core_0,
-                P_core_L=p_core_L,
-                P_cap_0=p_cap_0,
-                P_cap_L=p_cap_L,
+                enable_3d_compensation=use_3d,
+                **diag_3d,
                 result=sim,
                 message=(
                     f"Converged at Tmax = {tmax_star:.2f} C "
@@ -2091,14 +1851,12 @@ def run_cane_draw(
             status=SimulationStatus.INFEASIBLE,
             S_stack_target=s_target,
             Tmax_C=tmax_star,
-            tau0=sim.tau0,
+            tau0=tau0_out,
             S_stack=s_stack,
             S_ie_st=s_ie_st,
             S_ce_st=s_ce_st,
-            P_core_0=p_core_0,
-            P_core_L=p_core_L,
-            P_cap_0=p_cap_0,
-            P_cap_L=p_cap_L,
+            enable_3d_compensation=use_3d,
+            **diag_3d,
             result=sim,
             message=(
                 f"Solved Tmax = {tmax_star:.2f} C yielded S_stack = "
@@ -2111,6 +1869,7 @@ def run_cane_draw(
         return CaneDrawResult(
             status=SimulationStatus.CANCELLED,
             S_stack_target=s_target,
+            enable_3d_compensation=use_3d,
             message="Cane draw computation cancelled by the user.",
             advice="No action required.",
             elapsed_s=time.perf_counter() - start,
@@ -2119,6 +1878,7 @@ def run_cane_draw(
         return CaneDrawResult(
             status=SimulationStatus.DIVERGED,
             S_stack_target=s_target,
+            enable_3d_compensation=use_3d,
             message=f"Unexpected internal error: {exc!r}",
             advice="Check stack geometry and material laws.",
             elapsed_s=time.perf_counter() - start,
@@ -2206,9 +1966,9 @@ def run_cane_sweep(
                 S_stack_target=float(val),
                 Tmax_min_C=cane_cfg.Tmax_min_C,
                 Tmax_max_C=cane_cfg.Tmax_max_C,
-                core_bc=cane_cfg.core_bc,
-                cap_bc=cane_cfg.cap_bc,
-                L_cane=cane_cfg.L_cane,
+                enable_3d_compensation=cane_cfg.enable_3d_compensation,
+                f_enclosure=cane_cfg.f_enclosure,
+                c_squeeze=cane_cfg.c_squeeze,
             )
         else:
             step_inputs = base_inputs.with_process(tension=float(val))
